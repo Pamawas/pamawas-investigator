@@ -1,5 +1,6 @@
 """Select and budget the context sent to an investigation model."""
 
+import collections
 import hashlib
 import json
 import re
@@ -19,6 +20,7 @@ HISTORY_BYTES = 32 * 1024
 MODEL_INPUT_BYTES = 64 * 1024
 
 _CATALOG_CANDIDATE_LIMIT = 12
+_REJECTED_CANDIDATE_SAMPLE_LIMIT = 12
 _EXPRESSION_WORD = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
 
 prompt_size_bytes = Histogram(
@@ -45,7 +47,7 @@ rejected_evidence = Counter(
 
 def _score_metrics(
     incident: dict[str, Any], metrics: dict[str, Any]
-) -> list[tuple[int, str, str, dict]]:
+) -> tuple[list[tuple[int, str, str, dict]], list[tuple[str, str]]]:
     title = incident.get("incident", {}).get("title", "")
     domain = set(metric_semantic_terms(title))
     referenced = {
@@ -54,8 +56,10 @@ def _score_metrics(
         for name in _EXPRESSION_WORD.findall(event.get("expression", ""))
     }
     ranked = []
-    for name, descriptor in metrics.items():
+    rejected = []
+    for name, descriptor in sorted(metrics.items()):
         if not isinstance(descriptor, dict) or len(name) > 160:
+            rejected.append((name[:160], "invalid_descriptor"))
             continue
         exact = name in referenced
         text = f"{name} {descriptor.get('help') or ''}"
@@ -63,7 +67,19 @@ def _score_metrics(
         if score > 0:
             reason = "alert_expression" if exact else "incident_domain_overlap"
             ranked.append((score, name, reason, descriptor))
-    return sorted(ranked, key=lambda item: (-item[0], item[1]))
+        else:
+            rejected.append((name, "no_incident_domain_overlap"))
+    return sorted(ranked, key=lambda item: (-item[0], item[1])), rejected
+
+
+def _candidate_rejections(items: list[tuple[str, str]]) -> dict[str, Any]:
+    return {
+        "counts": dict(collections.Counter(reason for _, reason in items)),
+        "sample": [
+            {"name": name, "reason": reason}
+            for name, reason in sorted(items)[:_REJECTED_CANDIDATE_SAMPLE_LIMIT]
+        ],
+    }
 
 
 def catalog_prompt(
@@ -73,7 +89,7 @@ def catalog_prompt(
     incident = json.loads(rendered_incident)
     catalog = context.telemetry_catalog or {}
     metrics = catalog.get("prometheus", {})
-    ranked = _score_metrics(incident, metrics)
+    ranked, rejected = _score_metrics(incident, metrics)
     coverage = context.loki_target_coverage or {}
     payload: dict[str, Any] = {"prometheus": []}
     selected: list[dict[str, Any]] = []
@@ -85,6 +101,8 @@ def catalog_prompt(
         })
     elif coverage:
         payload["loki"] = {"coverage_gap": coverage.get("reason")}
+    if not metrics and context.telemetry_catalog_revision_id:
+        payload["prometheus_coverage_gap"] = "provider_catalog_unavailable"
 
     for score, name, reason, descriptor in ranked[:_CATALOG_CANDIDATE_LIMIT]:
         candidate = {
@@ -96,12 +114,15 @@ def catalog_prompt(
         payload["prometheus"].append(candidate)
         if len(prompt_data_bytes(payload)) > CATALOG_BYTES:
             payload["prometheus"].pop()
+            rejected.append((name, "catalog_byte_budget"))
             continue
         selected.append({
             "provider": "prometheus", "name": name, "score": score, "reason": reason,
         })
 
-    rendered = prompt_data_bytes(payload).decode() if selected or coverage else ""
+    rejected.extend((name, "catalog_candidate_limit") for _, name, _, _ in
+                    ranked[_CATALOG_CANDIDATE_LIMIT:])
+    rendered = prompt_data_bytes(payload).decode() if selected or len(payload) > 1 else ""
     return rendered, {
         "catalog_revision_id": context.telemetry_catalog_revision_id,
         "catalog_content_hash": context.telemetry_catalog_content_hash,
@@ -109,6 +130,7 @@ def catalog_prompt(
         "prometheus_entries": len(metrics),
         "prometheus_below_relevance_floor": len(metrics) - len(ranked),
         "prometheus_omitted_for_budget": len(ranked) - len(payload["prometheus"]),
+        "prometheus_candidate_rejections": _candidate_rejections(rejected),
         "loki_target_coverage": {
             key: coverage[key] for key in ("validated", "reason", "label", "start", "end", "probes")
             if key in coverage

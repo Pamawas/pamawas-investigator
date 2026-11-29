@@ -221,6 +221,7 @@ class IncidentContext:
     condition_state: str | None = None
     condition_state_reason: str | None = None
     error: str | None = None
+    evaluated_at: datetime | None = None
 
     def __post_init__(self):
         if self.affected_services is None:
@@ -283,6 +284,8 @@ class InvestigationState:
     exhausted_data_tools: set[str] = field(default_factory=set)
     recovered_data_tools: set[str] = field(default_factory=set)
     context: IncidentContext | None = None
+    context_snapshot: dict[str, Any] | None = None
+    legacy_prompt_context: bool = False
     prompt_context_audit: dict[str, Any] = field(default_factory=dict)
     prompt_prefix_messages: int = 0
     prompt_messages_omitted: int = 0

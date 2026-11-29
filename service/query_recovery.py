@@ -318,7 +318,9 @@ def _has_time_variation(result: dict[str, Any]) -> bool:
 
 def _incident_label_values(context: IncidentContext) -> dict[str, list[str]]:
     """Return stable, de-duplicated label values from the incident lifecycle."""
-    values_by_key: dict[str, list[str]] = {}
+    values_by_key: dict[str, list[str]] = {
+        key: [value] for key, value in context.condition_ref.labels.items()
+    } if context.condition_ref is not None else {}
     events = sorted(
         context.events or [],
         key=lambda event: (
@@ -405,7 +407,7 @@ def investigation_window(context: IncidentContext) -> tuple[str, str]:
     end = (
         datetime.fromisoformat(context.resolved_at.replace("Z", "+00:00"))
         if context.resolved_at
-        else datetime.now(UTC)
+        else context.evaluated_at or datetime.now(UTC)
     )
     return (
         (start - timedelta(minutes=5)).isoformat(),

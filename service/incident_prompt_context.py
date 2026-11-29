@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -20,6 +21,7 @@ MAX_ANNOTATIONS_PER_EVENT = 8
 MAX_ANNOTATIONS_TOTAL = 16
 MAX_ANNOTATION_TEXT = 256
 MAX_TEXT = 256
+MAX_SCOPE_VALUE = 512
 MAX_TITLE = 512
 MAX_EXPRESSION = 2048
 
@@ -47,7 +49,13 @@ def _label_value(value: Any) -> str | None:
         return None
     if isinstance(value, float) and not math.isfinite(value):
         return None
-    return _bounded_text(value, MAX_TEXT)
+    rendered = str(value)
+    if (
+        not rendered.strip() or len(rendered) > MAX_SCOPE_VALUE
+        or any(ord(char) < 32 or ord(char) == 127 for char in rendered)
+    ):
+        return None
+    return rendered
 
 
 def _bounded_labels(
@@ -86,9 +94,12 @@ def _expression(raw_payload: Any) -> str | None:
         containers.extend(alert for alert in alerts if isinstance(alert, dict))
     for container in containers:
         for key in _EXPRESSION_KEYS:
-            expression = _bounded_text(container.get(key), MAX_EXPRESSION)
-            if expression is not None:
-                return expression
+            expression = container.get(key)
+            if (
+                isinstance(expression, str) and 0 < len(expression.strip()) <= MAX_EXPRESSION
+                and all(ord(char) >= 32 or char in "\r\n\t" for char in expression)
+            ):
+                return expression.strip()
     return None
 
 
@@ -318,7 +329,7 @@ def build_prompt_context(context: IncidentContext) -> PromptIncidentContext:
     targets = {
         target
         for value in context.affected_services or []
-        if (target := _bounded_text(value, MAX_TEXT)) is not None
+        if isinstance(value, str) and (target := _label_value(value.strip())) is not None
     }
     preferred_keys = (
         set(context.condition_ref.labels) if context.condition_ref is not None else set()
@@ -537,6 +548,39 @@ def _reduce_prompt_payload(payload: dict[str, Any], budget: int) -> str | None:
     )
     for reducer in reducers:
         if (rendered := reducer(payload, budget)) is not None:
+            return rendered
+    return None
+
+
+def render_snapshot_incident(document: dict[str, Any], budget: int) -> str | None:
+    """Budget a pinned incident while preserving its scope and primary observation."""
+    payload = deepcopy(document)
+    if (rendered := _render_within_budget(payload, budget)) is not None:
+        return rendered
+    payload["omissions"]["budget_reduced"] = True
+    for reducer in (_drop_event_annotations, _drop_event_labels, _drop_condition_labels):
+        if (rendered := reducer(payload, budget)) is not None:
+            return rendered
+    if (rendered := _drop_event_fields(
+        payload, ("title", "service", "environment", "severity", "source", "type"), budget
+    )) is not None:
+        return rendered
+
+    events = payload["events"]
+    required = {
+        next((index for index, event in enumerate(events) if event.get(field)), -1)
+        for field in ("expression", "measurement")
+    }
+    if events:
+        required.add(0)
+    # Preserve the original expression and measurement even if the other
+    # selected lifecycle events all need to be omitted.
+    for index in range(len(events) - 1, -1, -1):
+        if index in required:
+            continue
+        events.pop(index)
+        payload["omissions"]["events_omitted"] += 1
+        if (rendered := _render_within_budget(payload, budget)) is not None:
             return rendered
     return None
 

@@ -32,6 +32,7 @@ from metrics import (
 )
 from otel import OTelConfig, init_tracer
 from ratelimit_middleware import RateLimitMiddleware
+from service.context_snapshot import ContextBudgetError
 from service.investigator import PROMPT_VERSION, PamawasInvestigator
 
 # Configure structured logging
@@ -652,6 +653,13 @@ async def _run_investigation_task(run_id: str, incident_id: str, request_key_has
         await investigator.investigate_async(
             incident_id, request_key_hash, run_id=run_id
         )
+    except ContextBudgetError:
+        if investigator.persistence is not None:
+            await asyncio.to_thread(
+                investigator.persistence.update_run_status, run_id, "failed_terminal",
+                safe_error_code="prompt_context_budget_exceeded",
+            )
+        log.warning("investigation_context_budget_exceeded", run_id=run_id, incident_id=incident_id)
     except _BACKGROUND_OPERATION_ERRORS as e:
         log.error(
             "investigation_task_failed",

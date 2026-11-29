@@ -53,7 +53,7 @@ def incident_bounds(context: IncidentContext | None) -> tuple[float, float] | No
         start = datetime.fromisoformat(context.started_at.replace("Z", "+00:00"))
         end = (
             datetime.fromisoformat(context.resolved_at.replace("Z", "+00:00"))
-            if context.resolved_at else datetime.now(UTC)
+            if context.resolved_at else context.evaluated_at or datetime.now(UTC)
         )
     except ValueError:
         return None
@@ -111,6 +111,8 @@ def _parse_annotation_measurement(value: Any) -> tuple[float, str] | None:
         number = float(match.group("number").replace(",", ""))
     except ValueError:
         return None
+    if not math.isfinite(number):
+        return None
     unit = (match.group("unit") or "").strip()
     if unit.lower() in {"percent", "percentage", "pct"}:
         unit = "%"
@@ -135,6 +137,13 @@ def annotation_measurement(raw_payload: Any) -> tuple[float, str] | None:
     return min(candidates)[-1] if candidates else None
 
 
+def _event_measurement(event: dict) -> tuple[float, str] | None:
+    measurement = event.get("measurement")
+    if isinstance(measurement, dict) and isinstance(measurement.get("value"), (int, float)):
+        return measurement["value"], str(measurement.get("unit") or "")
+    return annotation_measurement(event.get("raw_payload"))
+
+
 def alert_observation(
     context: IncidentContext | None, format_timestamp
 ) -> tuple[str, str]:
@@ -151,7 +160,7 @@ def alert_observation(
         ),
     )
     for event in events:
-        measurement = annotation_measurement(event.get("raw_payload"))
+        measurement = _event_measurement(event)
         if measurement is None:
             continue
         value, unit = measurement

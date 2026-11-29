@@ -284,23 +284,89 @@ class InvestigationPersistence:
         finally:
             self._put_connection(conn)
 
-    def load_investigation_policies(self) -> tuple[InvestigationPolicy, ...]:
-        """Read the enabled policy versions in a single database snapshot."""
+    def load_investigation_policies(
+        self, versions: list[list] | None = None
+    ) -> tuple[InvestigationPolicy, ...]:
+        """Read enabled versions, or retrieve the exact versions pinned by a run."""
+        if versions == []:
+            return ()
+        query = """
+            SELECT id, version, priority, labels, provider, metric_type, metric_unit,
+                   minimum_observations, recommendation, runbook_reference
+            FROM investigation_policies
+        """
+        if versions is None:
+            query += " WHERE enabled"
+            params = ()
+        else:
+            query += " WHERE (id, version) IN (SELECT * FROM unnest(%s::text[], %s::int[]))"
+            params = ([pair[0] for pair in versions], [pair[1] for pair in versions])
         conn = self._get_connection()
         try:
             with conn.cursor() as cursor:
-                cursor.execute(
-                    """
-                    SELECT id, version, priority, labels, provider, metric_type, metric_unit,
-                           minimum_observations, recommendation, runbook_reference
-                    FROM investigation_policies
-                    WHERE enabled
-                    """
-                )
+                cursor.execute(query, params)
                 policies = tuple(InvestigationPolicy(*row) for row in cursor.fetchall())
             conn.commit()
             return policies
         except psycopg2.Error:
+            conn.rollback()
+            raise
+        finally:
+            self._put_connection(conn)
+
+    @staticmethod
+    def _read_prompt_snapshot(cursor, run_id: str) -> dict[str, Any] | None:
+        cursor.execute(
+            "SELECT context_hash, context FROM investigation_context_snapshots WHERE run_id = %s",
+            (run_id,),
+        )
+        row = cursor.fetchone()
+        return {"context_hash": row[0], "context": row[1]} if row else None
+
+    def load_prompt_snapshot(self, run_id: str) -> dict[str, Any] | None:
+        conn = self._get_connection()
+        try:
+            with conn.cursor() as cursor:
+                snapshot = self._read_prompt_snapshot(cursor, run_id)
+            conn.commit()
+            return snapshot
+        except psycopg2.Error:
+            conn.rollback()
+            raise
+        finally:
+            self._put_connection(conn)
+
+    def pin_prompt_snapshot(self, run_id: str, snapshot: dict[str, Any]) -> dict[str, Any]:
+        """Serialize concurrent pins on the owning run and return the winning snapshot."""
+        conn = self._get_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT id FROM investigation_runs WHERE id = %s FOR UPDATE", (run_id,)
+                )
+                if cursor.fetchone() is None:
+                    raise RuntimeError("Cannot pin context for a missing investigation run")
+                existing = self._read_prompt_snapshot(cursor, run_id)
+                if existing is not None:
+                    conn.commit()
+                    return existing
+                document = snapshot["context"]
+                cursor.execute(
+                    """
+                    INSERT INTO investigation_context_snapshots
+                        (run_id, catalog_revision_id, context_hash, context)
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (run_id, document["catalog_revision_id"], snapshot["context_hash"],
+                     psycopg2.extras.Json(document)),
+                )
+                cursor.execute(
+                    "UPDATE investigation_runs SET prompt_version = %s WHERE id = %s",
+                    (document["versions"]["prompt_builder"], run_id),
+                )
+            conn.commit()
+            return snapshot
+        except (psycopg2.Error, RuntimeError, TypeError, ValueError, KeyError):
             conn.rollback()
             raise
         finally:
@@ -602,7 +668,9 @@ class InvestigationPersistence:
             with conn.cursor() as cursor:
                 cursor.execute(
                     """
-                    SELECT id, status, run_kind, catalog_revision_id
+                    SELECT id, status, run_kind, catalog_revision_id, prompt_version,
+                           prompt_context_audit IS NOT NULL, max_tool_calls,
+                           prompt_context_audit #>> '{latest,turn}'
                     FROM investigation_runs
                     WHERE incident_id = %s AND request_key_hash = %s
                     """,
@@ -641,6 +709,10 @@ class InvestigationPersistence:
                 "status": run[1],
                 "run_kind": run[2],
                 "catalog_revision_id": run[3],
+                "prompt_version": run[4],
+                "has_prompt_audit": run[5],
+                "max_tool_calls": run[6],
+                "last_audited_turn": run[7],
                 "tool_executions": tools,
                 "evidence": evidence,
             }
