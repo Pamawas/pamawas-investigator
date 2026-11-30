@@ -154,7 +154,7 @@ async def test_grafana_fact_excludes_healthy_replicas_and_nonincident_samples(
     assert [metric.value for metric in _metrics_from_tool_calls(calls)] == [0]
     fact = next(finding for finding in findings if finding.source is EvidenceSource.PROMETHEUS)
     assert fact.type is EvidenceType.FACT
-    assert "last queried value was 0" in fact.content
+    assert "Latest sample was failed (up=0)" in fact.content
 
 
 @pytest.mark.asyncio

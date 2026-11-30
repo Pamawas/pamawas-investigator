@@ -13,7 +13,7 @@ from typing import Any
 from adapters import LokiError, PrometheusError
 from models import IncidentContext, ToolResult
 from service.metric_semantics import metric_semantic_terms
-from service.prometheus_admission import source_prometheus_scope
+from service.prometheus_admission import scoped_alert_expression, source_prometheus_scope
 from service.telemetry_observations import incident_window
 from service.telemetry_queries import query_loki_observations, query_prometheus_observations
 
@@ -510,7 +510,7 @@ class QueryRecovery:
         return result
 
     async def _call_prometheus(
-        self, expression: str, start: str, end: str, metadata: dict,
+        self, expression: str, start: str, end: str, metadata: dict | None = None,
     ) -> dict:
         arguments = {"promql": expression, "start": start, "end": end}
         result = await self.call(
@@ -520,6 +520,16 @@ class QueryRecovery:
         if result.get("status") == "success" and "target_coverage" in result:
             self._target_coverage["prometheus"] = result["target_coverage"]
         return result
+
+    async def replay_alert_expression(self) -> None:
+        if self.tools._prometheus_adapter is None:
+            return
+        expression = scoped_alert_expression(self.context)
+        if expression is None:
+            return
+        start, end = investigation_window(self.context)
+        result = await self._call_prometheus(expression, start, end)
+        result["signal_role"] = "alert_expression"
 
     async def recover_loki(self) -> None:
         coverage = await loki_target_coverage(self.tools._loki_adapter, self.context)

@@ -169,6 +169,14 @@ def alert_observation(
             }
         )
     if not observations:
+        labels = context.condition_ref.labels if context.condition_ref else {}
+        if all(labels.get(key) for key in ("namespace", "pod", "container", "reason")):
+            detail = "alert condition labels"
+            return (
+                f"Alert reported {labels['reason']} for container {labels['container']} "
+                f"in pod {labels['namespace']}/{labels['pod']}.",
+                detail,
+            )
         return "", ""
 
     first = observations[0]
@@ -268,7 +276,7 @@ def _is_hundred_literal(expression: str) -> bool:
     return re.fullmatch(r"100(?:\.0+)?", expression.strip()) is not None
 
 
-def _is_evidence_backed_percent_ratio(expression: str) -> bool:
+def _percent_ratio_metrics(expression: str) -> tuple[str, str] | None:
     """Recognize a conservative ratio-to-percent PromQL transformation.
 
     Provider metadata describes source metrics, not the final value of a
@@ -280,7 +288,7 @@ def _is_evidence_backed_percent_ratio(expression: str) -> bool:
     expression = _strip_outer_parentheses(expression)
     multiplications = _top_level_operator_positions(expression, "*")
     if not multiplications:
-        return False
+        return None
 
     ratio_expression = ""
     first = multiplications[0]
@@ -290,18 +298,22 @@ def _is_evidence_backed_percent_ratio(expression: str) -> bool:
     elif _is_hundred_literal(expression[:first]):
         ratio_expression = expression[first + 1:]
     if not ratio_expression:
-        return False
+        return None
 
     ratio_expression = _strip_outer_parentheses(ratio_expression)
     divisions = _top_level_operator_positions(ratio_expression, "/")
-    if not divisions:
-        return False
+    if len(divisions) != 1:
+        return None
     division = divisions[-1]
-    numerator = ratio_expression[:division]
-    denominator = ratio_expression[division + 1:]
-    numerator_metrics = set(_METRIC_REFERENCE.findall(numerator))
-    denominator_metrics = set(_METRIC_REFERENCE.findall(denominator))
-    return bool(numerator_metrics.intersection(denominator_metrics))
+    numerator = _strip_outer_parentheses(ratio_expression[:division])
+    denominator = _strip_outer_parentheses(ratio_expression[division + 1:])
+    if any(_has_top_level_arithmetic(part) for part in (numerator, denominator)):
+        return None
+    left = set(_METRIC_REFERENCE.findall(numerator))
+    right = set(_METRIC_REFERENCE.findall(denominator))
+    if len(left) == len(right) == 1:
+        return next(iter(left)), next(iter(right))
+    return None
 
 
 def _has_top_level_arithmetic(expression: str) -> bool:
@@ -312,16 +324,52 @@ def _has_top_level_arithmetic(expression: str) -> bool:
     )
 
 
-def metric_unit(expression: str, metadata: dict) -> str:
+def _metric_native_unit(name: str, descriptor: dict) -> str:
+    unit = str(descriptor.get("unit") or "").strip()
+    if unit:
+        return unit
+    canonical_name = name.removesuffix("_total").lower()
+    for suffix, known_unit in (
+        ("_bytes", "bytes"), ("_seconds", "seconds"), ("_milliseconds", "ms"), ("_ms", "ms"),
+    ):
+        if canonical_name.endswith(suffix):
+            return known_unit
+    return ""
+
+
+def _percent_ratio(expression: str, catalog: dict) -> tuple[str, str] | None:
+    ratio = _percent_ratio_metrics(expression)
+    if ratio is None:
+        return None
+    left, right = ratio
+    left_unit = _metric_native_unit(left, catalog.get(left) or {})
+    right_unit = _metric_native_unit(right, catalog.get(right) or {})
+    if left == right or (left_unit and left_unit == right_unit):
+        return ratio
+    return None
+
+
+def metric_unit(expression: str, metadata: dict, catalog: dict | None = None) -> str:
     unit = str(
         metadata.get("result_unit")
         or metadata.get("expression_unit")
-        or metadata.get("unit")
         or ""
     ).strip()
     if unit.lower() in ("percent", "percentage"):
         return "%"
-    if _is_evidence_backed_percent_ratio(expression):
+    if unit:
+        return unit
+    if _percent_ratio(expression, catalog or {}):
+        return "%"
+    declared_unit = str(metadata.get("unit") or "").strip()
+    if declared_unit.lower() in ("percent", "percentage", "%"):
+        return "%"
+    if _has_top_level_arithmetic(expression):
+        return ""
+    names = set(_METRIC_REFERENCE.findall(expression))
+    name = str(metadata.get("name") or (next(iter(names)) if len(names) == 1 else ""))
+    unit = _metric_native_unit(name, metadata)
+    if unit.lower() in ("percent", "percentage"):
         return "%"
     if (
         metadata.get("type") == "counter"
@@ -392,6 +440,27 @@ def _series_scope_score(
     )
 
 
+def _series_observation(name, points, unit, direct_up, format_timestamp) -> str:
+    latest_at, latest = points[-1]
+    latest_time = short_time(latest_at, format_timestamp)
+    if direct_up and all(value in (0, 1) for _, value in points):
+        failures = [at for at, value in points if value == 0]
+        failed = (
+            f"{len(failures)} of {len(points)} retained samples failed (up=0), last at "
+            f"{short_time(failures[-1], format_timestamp)}"
+            if failures else f"all {len(points)} retained samples succeeded"
+        )
+        state = "healthy (up=1)" if latest else "failed (up=0)"
+        return f"Prometheus scrape: {failed}. Latest sample was {state} at {latest_time}."
+    peak_at, peak = max(points, key=lambda point: point[1])
+    unit_note = "" if unit else " (unit unknown)"
+    return (
+        f"{name} peaked at {human_number(peak, unit)}{unit_note} "
+        f"at {short_time(peak_at, format_timestamp)}; "
+        f"the last queried value was {human_number(latest, unit)} at {latest_time}."
+    )
+
+
 def metric_observations(
     result: dict, format_timestamp, expression: str = "",
     context: IncidentContext | None = None,
@@ -428,21 +497,23 @@ def metric_observations(
         for key, value in item.get("metric", {}).items():
             label_values.setdefault(str(key), set()).add(str(value))
     varying = [key for key, values in sorted(label_values.items()) if len(values) > 1]
+    catalog = (context.telemetry_catalog or {}).get("prometheus", {}) if context else {}
+    ratio = _percent_ratio(expression, catalog)
     caption = metric_caption(expression, metadata)
-    unit = metric_unit(expression, metadata)
+    if ratio and ratio[0] != ratio[1]:
+        operands = [
+            name.removesuffix("_bytes").replace("MemTotal", "total").replace("_", " ")
+            for name in ratio
+        ]
+        caption = f"{operands[0].capitalize()} as a share of {operands[1].lower()}"
+    unit = metric_unit(expression, metadata, catalog)
+    direct_up = re.fullmatch(r"up\s*(?:\{[^{}]*\})?", expression.strip()) is not None
     observations = []
     for item, points in candidates[:2]:
         labels = item.get("metric", {})
         dimension = ", ".join(f"{key}={labels[key]}" for key in varying[:2] if key in labels)
         name = f"{caption} ({dimension})" if dimension else caption
-        peak_at, peak = max(points, key=lambda point: point[1])
-        latest_at, latest = points[-1]
-        observations.append(
-            f"{name} peaked at {human_number(peak, unit)} "
-            f"at {short_time(peak_at, format_timestamp)}; "
-            f"the last queried value was {human_number(latest, unit)} "
-            f"at {short_time(latest_at, format_timestamp)}."
-        )
+        observations.append(_series_observation(name, points, unit, direct_up, format_timestamp))
     return " ".join(observations)
 
 

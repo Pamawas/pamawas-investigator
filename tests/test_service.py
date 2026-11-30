@@ -502,8 +502,8 @@ def test_investigate_executes_tool_then_submits_findings(investigator):
     findings = investigator.investigate("inc")
 
     assert findings[0].type is EvidenceType.FACT
-    assert "peaked at 1" in findings[0].content
-    assert "last queried value was 0" in findings[0].content
+    assert "1 of 2 retained samples failed" in findings[0].content
+    assert "Latest sample was failed (up=0)" in findings[0].content
     assert findings[0].source_detail.startswith('query_prometheus: up{target="api"}')
     assert all(finding.content != "down" for finding in findings)
     investigator.tools._prometheus_adapter.query_range.assert_called_once_with(
@@ -964,10 +964,9 @@ def test_repeated_text_only_turns_force_data_queries_then_stop_unknown(investiga
         + investigator.MAX_REQUIRED_QUERY_FAILURES
     )
     assert findings[0].type is EvidenceType.UNKNOWN
-    assert any(
-        "required data queries did not succeed" in finding.content
-        for finding in findings
-    )
+    assert {"Prometheus was not queried.", "Loki was not queried."} <= {
+        finding.content for finding in findings
+    }
 
 
 def test_single_provider_can_finish_when_second_distinct_query_is_exhausted(investigator):
@@ -2052,7 +2051,7 @@ def test_provider_findings_are_grounded_in_exact_executed_queries(monkeypatch):
         EvidenceSource.LOKI,
         EvidenceSource.LLM,
     ]
-    assert "peaked at 86.5 at 18:35:00 WIB" in grounded[0].content
+    assert "peaked at 86.5 (unit unknown) at 18:35:00 WIB" in grounded[0].content
     assert "last queried value was 71 at 18:40:00 WIB" in grounded[0].content
     assert grounded[0].source_detail == (
         "query_prometheus: custom_utilization_expression "
@@ -2184,13 +2183,15 @@ def test_single_provider_fact_outranks_provider_gap_root_cause_unknown():
     assert len(causal_unknowns) == 1
     assert causal_unknowns[0].confidence == 0.0
     assert causal_unknowns[0].source_detail == "causal-verdict enforcement"
-    assert "Ceph OSD latency peaked at 271 ms" in causal_unknowns[0].content
+    assert causal_unknowns[0].content.startswith("Root cause unknown.")
+    assert "271 ms" not in causal_unknowns[0].content
     assert all("Root cause could not" not in finding.content for finding in completed)
     assert any("No usable data from query_loki" in finding.content for finding in completed)
     actions = [finding for finding in completed if finding.type is EvidenceType.RECOMMENDATION]
     assert len(actions) == 1
     assert actions[0].source_detail == "default investigation action"
-    assert "exact condition instance normal" in actions[0].content
+    assert "10.1.1.4:9283" in actions[0].content
+    assert "Ceph OSD High Latency onset" in actions[0].content
 
 
 def test_model_causal_verdict_is_preserved_as_capped_synthesis():

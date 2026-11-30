@@ -148,6 +148,26 @@ def _observation_identity(finding: Finding) -> tuple[str, str]:
     return finding.source.value, (detail or " ".join(finding.content.split())).lower()
 
 
+_SUPPORT_CLAUSE = re.compile(
+    r"\b(?:as evidenced by|as shown by|as indicated by|supported by|while|during)\b"
+)
+_CAUSE_FOLLOWS = re.compile(r"\b(?:caused by|due to|because of|resulted from|attributed to)\b")
+_EFFECT_FOLLOWS = re.compile(
+    r"(?<=\w)\s+(?:caused|triggered|led to|resulted in|increased|reduced|prevented)\b"
+)
+
+
+def _mechanism_terms(content: str) -> tuple[set[str], set[str]]:
+    proposition = _SUPPORT_CLAUSE.split(content.lower(), maxsplit=1)[0]
+    parts = _CAUSE_FOLLOWS.split(proposition, maxsplit=1)
+    if len(parts) == 2:
+        effect, mechanism = parts
+    else:
+        parts = _EFFECT_FOLLOWS.split(proposition, maxsplit=1)
+        mechanism, effect = parts if len(parts) == 2 else (proposition, "")
+    return _meaningful_terms(mechanism) - _meaningful_terms(effect), _meaningful_terms(proposition)
+
+
 @dataclass(frozen=True)
 class CausalSupport:
     """Relevant, materially distinct observations supporting one mechanism."""
@@ -196,13 +216,15 @@ class EvidencePolicy:
     ) -> CausalSupport:
         """Return distinct facts semantically connected to the candidate mechanism."""
         ignored = _premise_terms(context)
-        mechanism_terms = _meaningful_terms(candidate.content) - ignored
+        mechanism_terms, proposition_terms = _mechanism_terms(candidate.content)
+        mechanism_terms -= ignored
         if not mechanism_terms:
             return CausalSupport((), frozenset())
 
         indexes: list[int] = []
         dimensions: set[str] = set()
         identities: set[tuple[str, str]] = set()
+        observed_mechanism = False
         for index, fact in enumerate(facts):
             if (
                 fact.type is not EvidenceType.FACT
@@ -212,12 +234,16 @@ class EvidencePolicy:
             identity = _observation_identity(fact)
             if identity in identities:
                 continue
-            shared = mechanism_terms.intersection(_meaningful_terms(fact.content) - ignored)
+            observed = _meaningful_terms(fact.content) - ignored
+            shared = proposition_terms.intersection(observed)
             if not shared:
                 continue
             identities.add(identity)
             indexes.append(index)
             dimensions.update(shared)
+            observed_mechanism |= bool(mechanism_terms.intersection(observed))
+        if not observed_mechanism:
+            return CausalSupport((), frozenset())
         return CausalSupport(tuple(indexes), frozenset(dimensions))
 
     def validate(

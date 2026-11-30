@@ -33,11 +33,11 @@ _AGGREGATIONS = frozenset({
 # not bind a telemetry source to an alert instance.
 _ALERT_METADATA = frozenset({
     "actionable", "alert", "alertname", "component", "domain", "grafana_folder", "owner",
-    "receiver", "rule", "rulename", "rule_uid", "severity", "team",
+    "datasource_uid", "ref_id", "receiver", "rule", "rulename", "rule_uid", "severity", "team",
 })
 _QUALIFIERS = frozenset({
     "cluster", "environment", "env", "job", "namespace", "node", "platform",
-    "prometheus", "region", "zone",
+    "prometheus", "reason", "region", "zone",
 })
 _PARTITIONS = frozenset({"cluster", "namespace", "prometheus"})
 _GENERIC_DOMAIN = frozenset({
@@ -72,6 +72,14 @@ def _tokens(expression: str) -> list[str]:
     if offset != len(expression):
         raise PrometheusAdmissionError("unsupported_promql_syntax")
     return result
+
+
+def normalized_promql(expression: str) -> str:
+    """Reuse calls that differ only in formatting outside string literals."""
+    try:
+        return " ".join(_tokens(expression))
+    except PrometheusAdmissionError:
+        return expression
 
 
 def _matcher_value(token: str) -> str:
@@ -184,6 +192,32 @@ def _alert_reference_metrics(context: IncidentContext) -> set[str]:
     return metrics
 
 
+def scoped_alert_expression(context: IncidentContext) -> str | None:
+    """Return a source expression that can be replayed with exact instance scope."""
+    scope = source_prometheus_scope(context)
+    for event in reversed(context.events or []):
+        expression = event.get("expression")
+        labels = event.get("labels") or {}
+        if not isinstance(expression, str) or any(
+            labels.get(key) != value for key, value in scope.items()
+        ):
+            continue
+        try:
+            admit_prometheus_query(expression, context)
+            return expression
+        except PrometheusAdmissionError:
+            if not scope or not _NAME.fullmatch(expression):
+                continue
+        matchers = ",".join(f"{key}={json.dumps(value)}" for key, value in sorted(scope.items()))
+        candidate = f"{expression}{{{matchers}}}"
+        try:
+            admit_prometheus_query(candidate, context)
+            return candidate
+        except PrometheusAdmissionError:
+            continue
+    return None
+
+
 def source_prometheus_scope(context: IncidentContext) -> dict[str, str]:
     """Select the source's narrow labels, using its exporter identity when present."""
     if context.condition_ref is None:
@@ -192,7 +226,7 @@ def source_prometheus_scope(context: IncidentContext) -> dict[str, str]:
     bindings = {
         key: value for key, value in source.items()
         if value and _LABEL.fullmatch(key) and key not in _ALERT_METADATA | _QUALIFIERS
-        and not key.startswith("__")
+        and not key.startswith(("__", "app_kubernetes_io_"))
     }
     if bindings:
         bindings.update({key: value for key, value in source.items()

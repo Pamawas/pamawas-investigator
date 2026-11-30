@@ -69,6 +69,7 @@ from service.evidence_summary import (
 from service.incident_prompt_context import prompt_data_bytes, render_prompt_context
 from service.metric_semantics import metric_semantic_terms
 from service.persistence import InvestigationPersistence
+from service.prometheus_admission import normalized_promql
 from service.prompt_context import (
     CATALOG_BYTES,
     CHECKPOINT_BYTES,
@@ -93,8 +94,10 @@ from tools import InvestigatorTools, ToolRegistry
 
 logger = logging.getLogger(__name__)
 
-PROMPT_VERSION = "pamawas-investigator-v27"
-_SUPPORTED_CONTEXT_BUILDERS = frozenset({"pamawas-investigator-v26", PROMPT_VERSION})
+PROMPT_VERSION = "pamawas-investigator-v28"
+_SUPPORTED_CONTEXT_BUILDERS = frozenset({
+    "pamawas-investigator-v26", "pamawas-investigator-v27", PROMPT_VERSION,
+})
 
 _FULL_INVESTIGATION_DATA_TOOLS = ("query_prometheus", "query_loki")
 _VERIFICATION_DATA_TOOLS = ("query_prometheus",)
@@ -150,6 +153,8 @@ def _relevance_terms(value: Any) -> set[str]:
     for token in re.findall(r"[a-z0-9]+", str(value or "").lower()):
         if len(token) < 2 or token in _RELEVANCE_STOPWORDS:
             continue
+        if len(token) > 4 and token.endswith("ies"):
+            token = token[:-3] + "y"
         terms.add(token[:-1] if len(token) > 3 and token.endswith("s") else token)
     return terms
 
@@ -236,17 +241,26 @@ def _prometheus_relevance_score(
 def _select_relevant_prometheus_calls(
     calls: list[ToolResult], context: IncidentContext | None, limit: int
 ) -> list[ToolResult]:
-    scored = [
-        (index, _prometheus_relevance_score(call, context), call)
-        for index, call in enumerate(calls)
-    ]
+    scored = []
+    for index, call in enumerate(calls):
+        metadata = call.result.get("metric_metadata") or {}
+        if "show global variables" in str(metadata.get("help", "")).lower():
+            continue
+        score = _prometheus_relevance_score(call, context)
+        scored.append((index, score, call))
     scored = [item for item in scored if item[1] >= 0]
     if not scored:
         return []
     highest = max(item[1] for item in scored)
     floor = _relative_relevance_floor(highest)
-    selected = [item for item in scored if item[1] >= floor]
-    selected.sort(key=lambda item: (-item[1], item[0]))
+    selected = [
+        item for item in scored
+        if item[1] >= floor or item[2].result.get("signal_role") == "alert_expression"
+    ]
+    selected.sort(key=lambda item: (
+        item[2].result.get("signal_role") not in {"alert_expression", "recovered_primary"},
+        -item[1], item[0],
+    ))
     return [item[2] for item in selected[:limit]]
 
 
@@ -338,12 +352,13 @@ def _condition_evaluation_finding(
             f"; resource={reference.resource_type}:{reference.resource_id}; "
             f"instance={reference.instance_id}"
         )
+    checked_at = _format_query_timestamp(evaluation.observed_at.isoformat())
     if evaluation.state == ConditionState.NORMAL and evaluation.authoritative:
         return Finding(
             type=EvidenceType.FACT,
             content=(
                 "The authoritative alert source reports the exact condition instance as "
-                "normal, which conflicts with the incident remaining open."
+                f"normal at {checked_at}."
             ),
             source=EvidenceSource.ALERT,
             source_detail=detail,
@@ -354,7 +369,7 @@ def _condition_evaluation_finding(
             type=EvidenceType.FACT,
             content=(
                 "The authoritative alert source reports the exact condition instance as "
-                f"{evaluation.state.value}; recovery is not established."
+                f"{evaluation.state.value} at {checked_at}."
             ),
             source=EvidenceSource.ALERT,
             source_detail=detail,
@@ -363,7 +378,7 @@ def _condition_evaluation_finding(
     return Finding(
         type=EvidenceType.UNKNOWN,
         content=(
-            "The authoritative condition state could not establish recovery: "
+            f"The source condition check at {checked_at} was inconclusive: "
             f"{evaluation.detail}"
         ),
         source=EvidenceSource.SYSTEM,
@@ -780,7 +795,10 @@ def _representative_distinct_query_calls(
         if expression not in selected:
             order.append(expression)
         previous = selected.get(expression)
-        if previous is None or span >= previous[0]:
+        if previous is None or (
+            previous[1].result.get("signal_role") != "alert_expression"
+            and (span >= previous[0] or call.result.get("signal_role") == "alert_expression")
+        ):
             selected[expression] = (span, call)
     return [selected[expression][1] for expression in order]
 
@@ -1301,28 +1319,13 @@ def _fallback_causal_finding(
         finding for finding in findings
         if _fact_is_relevant_to_incident(finding, context)
     ]
-    if not facts:
-        return Finding(
-            type=EvidenceType.UNKNOWN,
-            content=(
-                "Root cause is unconfirmed. The retrieved observations do not identify "
-                "a responsible component or support a plausible causal mechanism."
-            ),
-            source=EvidenceSource.SYSTEM,
-            source_detail="causal-verdict enforcement",
-            confidence=0.0,
-        )
-
-    observations = " ".join(
-        finding.content.strip().rstrip(".") for finding in facts[:2]
+    reason = (
+        "Available observations establish the symptom. Evidence of the causal mechanism is missing."
+        if facts else "No direct observations identified a causal mechanism."
     )
     return Finding(
         type=EvidenceType.UNKNOWN,
-        content=(
-            "Root cause was not established. The run confirmed these observations: "
-            f"{observations}. None of the retrieved signals demonstrated which component "
-            "initiated the condition."
-        ),
+        content=f"Root cause unknown. {reason}",
         source=EvidenceSource.SYSTEM,
         source_detail="causal-verdict enforcement",
         confidence=0.0,
@@ -1430,11 +1433,39 @@ def _ensure_actions(
             content += f"\nRunbook {policy.runbook_reference}"
         detail = f"investigation policy {policy.id} v{policy.version}"
     else:
-        content = (
-            "Inspect the affected target's alert signal and adjacent logs over the incident "
-            "window. Follow the owning runbook for mitigation and verify that the alert source "
-            "reports the exact condition instance normal."
+        labels = context.condition_ref.labels if context and context.condition_ref else {}
+        targets = context.affected_services if context else []
+        target = next(
+            (
+                labels[key] for key in ("ceph_daemon", "pod", "instance", "service")
+                if labels.get(key)
+            ),
+            next(iter(targets or []), "the affected target"),
         )
+        symptom = context.title if context else "the alert"
+        if context and context.status == "resolved":
+            content = (
+                f"Review the {symptom} timeline for {target} around recovery "
+                "and record the change that preceded it."
+            )
+        elif any(finding.content.startswith("Prometheus scrape:") for finding in findings):
+            content = (
+                f"Check Prometheus Targets for the latest scrape error on {target} "
+                "and confirm the alert state at its source."
+            )
+        elif not any(
+            finding.source is EvidenceSource.PROMETHEUS and finding.type is EvidenceType.FACT
+            for finding in findings
+        ):
+            content = (
+                f"Open the {symptom} rule for {target} and capture its evaluated signal "
+                "and labels for the incident window."
+            )
+        else:
+            content = (
+                f"Check {target}'s service logs or events at the {symptom} onset "
+                "for the first error preceding the symptom."
+            )
         detail = "default investigation action"
     actions = [finding for finding in findings if finding.type != EvidenceType.RECOMMENDATION]
     return [*actions, Finding(
@@ -1516,6 +1547,7 @@ def _finalize_findings(
     finalized = _drop_trigger_restatements(finalized, incident_id)
     if not verification:
         finalized = _ground_findings_in_data_queries(finalized, tool_calls, context)
+        finalized.extend(_provider_coverage_findings(finalized, tool_calls))
     finalized = _drop_provider_contradictions(_deduplicate_findings(finalized))
     finalized = _ensure_causal_verdict_for_mode(
         finalized, tool_calls, verification, context
@@ -1523,6 +1555,35 @@ def _finalize_findings(
     finalized = _drop_superseded_process_unknowns(finalized)
     finalized = _deduplicate_findings(finalized)
     return _order_and_link_findings(finalized) if not verification else finalized
+
+
+def _provider_coverage_findings(
+    findings: list[Finding], tool_calls: list[ToolResult],
+) -> list[Finding]:
+    coverage = []
+    for name, source in (("Prometheus", EvidenceSource.PROMETHEUS), ("Loki", EvidenceSource.LOKI)):
+        calls = [call for call in tool_calls if call.tool_name == f"query_{name.lower()}"]
+        if any(finding.source is source for finding in findings):
+            continue
+        reasons = {str(call.result.get("reason") or "") for call in calls}
+        statuses = {call.result.get("status") for call in calls}
+        if not calls:
+            message = "was not queried"
+        elif reasons == {"loki_selector_missing_validated_target"}:
+            message = "query was blocked because no exact target selector was validated"
+        elif all(
+            reason.startswith(("prometheus_", "loki_", "invalid_telemetry_window"))
+            for reason in reasons
+        ):
+            message = "queries were blocked by scope or admission checks"
+        elif "success" in statuses or "empty" in statuses:
+            message = "returned no relevant observations used in this report"
+        else:
+            message = "query errors prevented usable observations"
+        coverage.append(Finding(
+            EvidenceType.UNKNOWN, f"{name} {message}.", source, 0.0, "recorded query coverage",
+        ))
+    return coverage
 
 
 def _ground_findings_in_data_queries(
@@ -1541,6 +1602,7 @@ def _ground_findings_in_data_queries(
         if (finding.type == EvidenceType.RECOMMENDATION
             or finding.source not in (EvidenceSource.PROMETHEUS, EvidenceSource.LOKI))
         and finding.type not in _CAUSAL_FINDING_TYPES
+        and not _finding_claims_no_provider_data(finding)
     ]
     grounded: list[Finding] = []
     alert_content, alert_detail = alert_observation(context, _format_query_timestamp)
@@ -1555,11 +1617,6 @@ def _ground_findings_in_data_queries(
             )
         )
     prometheus_calls = _successful_tool_calls(tool_calls, "query_prometheus")
-    if alert_content:
-        prometheus_calls = [
-            call for call in prometheus_calls
-            if call.result.get("signal_role") != "recovered_primary"
-        ]
     executed = {str(call.arguments.get("promql", "")) for call in prometheus_calls}
     prometheus_calls = [
         call for call in prometheus_calls
@@ -3272,6 +3329,10 @@ class PamawasInvestigator:
         request — same keys in a different order — compare equal. A model
         re-asking a question rarely re-types it identically.
         """
+        if function_name == "query_prometheus" and isinstance(function_args, dict):
+            expression = function_args.get("promql")
+            if isinstance(expression, str):
+                function_args = {**function_args, "promql": normalized_promql(expression)}
         try:
             rendered = json.dumps(function_args or {}, sort_keys=True, default=str)
         except (TypeError, ValueError):
@@ -4094,6 +4155,10 @@ class PamawasInvestigator:
         )
         explore_deadline = deadline - reserve
 
+        await self._replay_alert_expression(
+            state, context, messages, explore_deadline, verification
+        )
+
         exhausted_by = ""
         warned_about_deadline = False
         forced_submission_started = False
@@ -4345,15 +4410,6 @@ class PamawasInvestigator:
         ):
             state.exhausted_data_tools.update(missing)
             state.required_query_enforcement = False
-            state.findings.append(
-                Finding(
-                    type=EvidenceType.UNKNOWN,
-                    content=f"No usable data from {', '.join(missing)} after bounded attempts.",
-                    source=EvidenceSource.SYSTEM,
-                    source_detail="required data-query enforcement",
-                    confidence=0.0,
-                )
-            )
             messages.append({"role": "user", "content": (
                 "Provider retries are exhausted. Submit a cause assessment and suggested "
                 "actions from the successful query evidence now. Include the source gap "
@@ -4365,21 +4421,16 @@ class PamawasInvestigator:
         # A broken source must not hide deterministic evidence already returned
         # by another source. Causal synthesis remains explicitly labeled and
         # confidence-capped rather than being promoted to provider fact.
-        state.findings = _ground_partial_data_queries(
-            state.tool_calls, verification, state.context
-        )
-        state.findings.append(
-            Finding(
-                type=EvidenceType.UNKNOWN,
-                content=(
-                    "Investigation stopped because required data queries did not "
-                    f"succeed after enforced attempts: {', '.join(missing)}."
-                ),
-                source=EvidenceSource.SYSTEM,
-                source_detail="required data-query enforcement",
-                confidence=0.0,
+        if verification:
+            state.findings.append(
+                Finding(
+                    type=EvidenceType.UNKNOWN,
+                    content="Verification ended without a usable Prometheus observation.",
+                    source=EvidenceSource.SYSTEM,
+                    source_detail="required data-query enforcement",
+                    confidence=0.0,
+                )
             )
-        )
         state.findings = _finalize_findings(
             state.findings,
             state.tool_calls,
@@ -4409,6 +4460,30 @@ class PamawasInvestigator:
             self._truncate_result(call.result)
         )
         logger.info("Harness recovery tool %s with args %s", call.tool_name, call.arguments)
+
+    async def _replay_alert_expression(
+        self, state: InvestigationState, context: IncidentContext, messages: list[dict],
+        explore_deadline: float, verification: bool,
+    ) -> None:
+        remaining = min(10.0, explore_deadline - time.monotonic())
+        if (
+            verification or state.tool_calls or not context.telemetry_catalog_revision_id
+            or not context.started_at or remaining <= 0
+        ):
+            return
+        recovery = QueryRecovery(self.tools, context, self.config.loki_max_log_lines)
+        try:
+            async with asyncio.timeout(remaining):
+                await recovery.replay_alert_expression()
+        except (TimeoutError, ValueError) as exc:
+            logger.info("Alert expression replay for %s ended: %s", state.incident_id, exc)
+        for call in recovery.calls:
+            self._record_recovery_call(call, state)
+            if call.result.get("status") == "success":
+                messages.append({"role": "user", "content": (
+                    "The harness replayed the exact source alert expression. "
+                    + json.dumps(_prometheus_query_finding(call, context).to_dict())
+                )})
 
     async def _recover_data_query(
         self, name: str, arguments: dict, result: dict,

@@ -179,7 +179,7 @@ def test_counter_rate_preserves_provider_declared_unit(monkeypatch):
     )
 
 
-def test_counter_rate_does_not_infer_unit_from_metric_name(monkeypatch):
+def test_counter_rate_uses_prometheus_unit_suffix(monkeypatch):
     monkeypatch.setenv("TZ", "Asia/Jakarta")
     call = ToolResult(
         "query_prometheus",
@@ -205,8 +205,7 @@ def test_counter_rate_does_not_infer_unit_from_metric_name(monkeypatch):
 
     findings = _ground_findings_in_data_queries([], [call], incident())
 
-    assert "2.5 units per second" in findings[0].content
-    assert "bytes per second" not in findings[0].content
+    assert "2.50 B per second" in findings[0].content
 
 
 def test_composite_same_metric_ratio_scaled_by_100_renders_percent(monkeypatch):
@@ -324,7 +323,7 @@ def test_causal_synthesis_removes_superseded_process_only_gap(monkeypatch):
     )
 
     assert any(
-        finding.type == EvidenceType.UNKNOWN and "Root cause was not established" in finding.content
+        finding.type == EvidenceType.UNKNOWN and "Root cause unknown" in finding.content
         for finding in findings
     )
     assert not any(

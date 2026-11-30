@@ -5,6 +5,7 @@ import pytest
 
 from adapters.circuit_breaker import CircuitBreaker, CircuitState
 from models import (
+    ConditionReference,
     EvidenceSource,
     EvidenceType,
     Finding,
@@ -20,6 +21,7 @@ from service.investigator import (
     _logs_from_tool_calls,
     _metrics_from_tool_calls,
 )
+from service.prometheus_admission import scoped_alert_expression
 
 
 def metric_call(expression: str, value: str = "1", metadata: dict | None = None) -> ToolResult:
@@ -256,10 +258,7 @@ def test_provider_pair_does_not_make_unrelated_fact_causal_support():
     ]
 
     completed = _ensure_causal_verdict(findings, [])
-    causal = [finding for finding in completed if finding.type == EvidenceType.HYPOTHESIS]
-    assert len(causal) == 1
-    assert causal[0].confidence == 0.55
-    assert causal[0].supports_evidence == [0]
+    assert completed[-1].type == EvidenceType.UNKNOWN
 
 
 def test_full_finalizer_accepts_same_provider_independent_mechanism_support():
@@ -312,6 +311,120 @@ def test_metric_caption_does_not_borrow_incident_title():
 
     assert findings[0].content.startswith("Nuq queue depth peaked")
     assert not findings[0].content.startswith("Database Queue Latency")
+
+
+def test_target_down_keeps_failed_scrape_before_healthy_latest_sample():
+    context = IncidentContext("inc_scrape", "Prometheus Target Down", affected_services=["tunnel"])
+    call = metric_call('up{job="tunnel",instance="target:2000"}')
+    call.result["data"]["result"][0]["values"] = [[1, "0"], [2, "1"], [3, "1"], [4, "1"]]
+
+    findings = _finalize_findings([], [call], context, context.incident_id, False)
+
+    assert "1 of 4 retained samples failed (up=0)" in findings[0].content
+    assert "Latest sample was healthy (up=1)" in findings[0].content
+    assert findings[-1].content.startswith("Check Prometheus Targets")
+
+
+def test_memory_ratio_and_alert_measurement_keep_distinct_units():
+    context = IncidentContext(
+        "inc_mem", "Linux Node High Memory", affected_services=["node-a"],
+        events=[{"id": "e1", "timestamp": "2026-11-30T22:23:30Z", "status": "firing",
+                 "measurement": {"value": 85.02, "unit": "%"}}],
+    )
+    call = metric_call(
+        '100 * (node_memory_Active_bytes{instance="node-a"} / '
+        'node_memory_MemTotal_bytes{instance="node-a"})',
+        "71.384752",
+    )
+
+    findings = _ground_findings_in_data_queries([], [call], context)
+
+    assert "85.02%" in findings[0].content
+    assert "as a share of" in findings[1].content
+    assert "71.38%" in findings[1].content
+
+
+def test_mysql_slow_query_report_keeps_counter_ahead_of_configuration():
+    context = IncidentContext(
+        "inc_mysql", "MySQL Slow Query Rate High", affected_services=["mariadb-0"],
+        events=[{"id": "e1", "status": "firing", "measurement": {
+            "value": 68, "unit": "slow queries/5m",
+        }}],
+    )
+    calls = [
+        metric_call(
+            'mysql_global_variables_log_slow_query{instance="mariadb-0"}', "0",
+            {"help": "Generic gauge metric from SHOW GLOBAL VARIABLES."},
+        ),
+        metric_call('mysql_global_status_slow_queries{instance="mariadb-0"}', "121"),
+    ]
+
+    findings = _ground_findings_in_data_queries([], calls, context)
+
+    assert "68 slow queries/5m" in findings[0].content
+    assert "mysql_global_status_slow_queries" in findings[1].source_detail
+    assert all("log_slow_query" not in finding.source_detail for finding in findings)
+
+
+def test_image_pull_payload_names_workload_and_distinguishes_unqueried_loki():
+    reference = ConditionReference(
+        version=1, source="grafana", evaluator="managed_alerting", resource_type="alert_rule",
+        resource_id="image-pull", instance_id="instance", tenant_id="1",
+        labels={
+            "namespace": "workers", "pod": "worker-f8c", "container": "agent",
+            "reason": "ImagePullBackOff", "datasource_uid": "prometheus", "ref_id": "A",
+        },
+    )
+    context = IncidentContext("inc_image", "Kubernetes Image Pull Error", condition_ref=reference)
+    blocked = ToolResult(
+        "query_prometheus", {},
+        {"status": "error", "reason": "prometheus_selector_outside_source_instance"}, 0,
+    )
+
+    findings = _finalize_findings([], [blocked], context, context.incident_id, False)
+
+    assert "ImagePullBackOff for container agent in pod workers/worker-f8c" in findings[0].content
+    assert any("Prometheus queries were blocked" in finding.content for finding in findings)
+    assert any(finding.content == "Loki was not queried." for finding in findings)
+
+
+def test_alert_expression_replay_binds_the_exact_instance_without_alert_metadata():
+    labels = {
+        "instance": "target:2000", "job": "tunnel", "ref_id": "A", "datasource_uid": "prometheus",
+    }
+    reference = ConditionReference(
+        version=1, source="grafana", evaluator="managed_alerting", resource_type="alert_rule",
+        resource_id="scrape", instance_id="instance", tenant_id="1", labels=labels,
+    )
+    context = IncidentContext(
+        "inc_scrape", "Prometheus Target Down", condition_ref=reference,
+        events=[{"expression": "up", "labels": labels}],
+    )
+
+    assert scoped_alert_expression(context) == 'up{instance="target:2000",job="tunnel"}'
+    context.events[0]["labels"] = {**labels, "instance": "neighbour:2000"}
+    assert scoped_alert_expression(context) is None
+
+
+def test_ceph_latency_only_does_not_support_disk_bottleneck():
+    context = IncidentContext("inc_ceph", "Ceph OSD High Latency", affected_services=["osd.0"])
+    calls = [
+        metric_call('ceph_osd_apply_latency_ms{ceph_daemon="osd.0"}', "1683"),
+        metric_call('ceph_osd_commit_latency_ms{ceph_daemon="osd.0"}', "1683"),
+    ]
+    hypothesis = Finding(
+        EvidenceType.HYPOTHESIS,
+        "The latency spike was caused by a temporary disk I/O bottleneck, as evidenced by "
+        "synchronized apply and commit latency.",
+        EvidenceSource.LLM,
+        0.6,
+    )
+
+    findings = _finalize_findings([hypothesis], calls, context, context.incident_id, False)
+
+    assert any("1,683 ms" in finding.content for finding in findings)
+    assert any(finding.content.startswith("Root cause unknown.") for finding in findings)
+    assert all(finding.type is not EvidenceType.HYPOTHESIS for finding in findings)
 
 
 def test_circuit_breaker_stdlib_logging_does_not_raise(caplog):
