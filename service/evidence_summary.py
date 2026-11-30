@@ -4,10 +4,11 @@ import json
 import math
 import re
 from collections import Counter
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from models import IncidentContext
+from service.telemetry_observations import incident_window
 
 _TIMESTAMP_PREFIX = re.compile(r"^\s*\d{4}-\d{2}-\d{2}T\S+\s+")
 _LEVEL_PREFIX = re.compile(r"^(?:WARN|ERRO|ERROR|INFO|DEBUG|TRACE|FATAL)\s+", re.IGNORECASE)
@@ -50,17 +51,10 @@ def incident_bounds(context: IncidentContext | None) -> tuple[float, float] | No
     if context is None or not context.started_at:
         return None
     try:
-        start = datetime.fromisoformat(context.started_at.replace("Z", "+00:00"))
-        end = (
-            datetime.fromisoformat(context.resolved_at.replace("Z", "+00:00"))
-            if context.resolved_at else context.evaluated_at or datetime.now(UTC)
-        )
+        start, end = incident_window(context, datetime.now(UTC))
     except ValueError:
         return None
-    return (
-        (start - timedelta(minutes=5)).timestamp(),
-        (end + timedelta(minutes=5)).timestamp(),
-    )
+    return start.timestamp(), end.timestamp()
 
 
 def short_time(timestamp: float, format_timestamp) -> str:

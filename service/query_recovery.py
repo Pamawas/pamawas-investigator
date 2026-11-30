@@ -12,6 +12,10 @@ from typing import Any
 
 from adapters import LokiError, PrometheusError
 from models import IncidentContext, ToolResult
+from service.metric_semantics import metric_semantic_terms
+from service.prometheus_admission import source_prometheus_scope
+from service.telemetry_observations import incident_window
+from service.telemetry_queries import query_loki_observations, query_prometheus_observations
 
 logger = logging.getLogger(__name__)
 _METRIC_SELECTOR = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^{}]*\})?$")
@@ -30,105 +34,9 @@ _EXACT_LABEL_MATCHER = re.compile(
     r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"((?:\\.|[^"\\])*)"'
 )
 
-# Provider-neutral words that describe alert severity, metric encoding, or
-# measurement units rather than an incident domain. They must not be enough to
-# make two otherwise unrelated metrics "relevant" to each other.
-_SEMANTIC_STOP_TERMS = frozenset(
-    {
-        "alert",
-        "absent",
-        "after",
-        "age",
-        "average",
-        "avg",
-        "before",
-        "bucket",
-        "byte",
-        "bytes",
-        "count",
-        "counter",
-        "critical",
-        "cluster",
-        "current",
-        "duration",
-        "error",
-        "errors",
-        "failed",
-        "failure",
-        "failures",
-        "gauge",
-        "health",
-        "healthy",
-        "high",
-        "histogram",
-        "incident",
-        "info",
-        "instance",
-        "job",
-        "last",
-        "latency",
-        "low",
-        "maximum",
-        "max",
-        "minimum",
-        "min",
-        "missing",
-        "namespace",
-        "normal",
-        "not",
-        "percent",
-        "percentage",
-        "production",
-        "quantile",
-        "ratio",
-        "rate",
-        "request",
-        "requests",
-        "response",
-        "responses",
-        "second",
-        "seconds",
-        "service",
-        "slow",
-        "status",
-        "success",
-        "successful",
-        "sum",
-        "saturation",
-        "target",
-        "threshold",
-        "timeout",
-        "timeouts",
-        "total",
-        "unit",
-        "unhealthy",
-        "usage",
-        "utilization",
-        "value",
-        "values",
-        "warning",
-    }
-)
-
 
 def _tokens(value: Any) -> set[str]:
     return set(_TOKEN.findall(str(value or "").lower().replace("_", " ")))
-
-
-def metric_semantic_terms(value: Any) -> list[str]:
-    """Return ordered domain terms without metric-format or severity noise."""
-    terms = []
-    for token in _TOKEN.findall(str(value or "").lower().replace("_", " ")):
-        normalized = token[:-1] if len(token) > 3 and token.endswith("s") else token
-        if (
-            len(normalized) < 2
-            or normalized.isdigit()
-            or re.fullmatch(r"[pq]\d{1,3}", normalized)
-            or normalized in _SEMANTIC_STOP_TERMS
-        ):
-            continue
-        terms.append(normalized)
-    return terms
 
 
 def _semantic_tokens(value: Any) -> set[str]:
@@ -403,16 +311,8 @@ def _expression_target_coverage(
 
 def investigation_window(context: IncidentContext) -> tuple[str, str]:
     """Use the incident's historical window, including a short baseline and tail."""
-    start = datetime.fromisoformat(context.started_at.replace("Z", "+00:00"))
-    end = (
-        datetime.fromisoformat(context.resolved_at.replace("Z", "+00:00"))
-        if context.resolved_at
-        else context.evaluated_at or datetime.now(UTC)
-    )
-    return (
-        (start - timedelta(minutes=5)).isoformat(),
-        (end + timedelta(minutes=5)).isoformat(),
-    )
+    start, end = incident_window(context, datetime.now(UTC))
+    return start.isoformat(), end.isoformat()
 
 
 def _loki_target_pairs(
@@ -473,19 +373,6 @@ async def loki_target_coverage(adapter, context: IncidentContext) -> dict[str, A
     return context.loki_target_coverage
 
 
-def loki_result_has_target(result: dict[str, Any], coverage: dict[str, Any]) -> bool:
-    """Check returned stream labels before messages, grounding, or persistence use them."""
-    data = result.get("data")
-    streams = data.get("result") if isinstance(data, dict) else None
-    if not isinstance(streams, list):
-        return False
-    return all(
-        isinstance(stream, dict) and isinstance(stream.get("stream"), dict)
-        and stream["stream"].get(coverage["label"]) == coverage["value"]
-        for stream in streams
-    )
-
-
 class QueryRecovery:
     """Record discovery and data calls so recovery evidence remains auditable."""
 
@@ -515,6 +402,15 @@ class QueryRecovery:
         """Match incident identities against Prometheus's returned keys and values."""
         provider = "prometheus"
         if self._prometheus_selector_checked:
+            return self._prometheus_selector
+        if self.context.telemetry_catalog_revision_id and (
+            binding := source_prometheus_scope(self.context)
+        ):
+            self._prometheus_selector_checked = True
+            matchers = ",".join(
+                f"{key}={json.dumps(value)}" for key, value in sorted(binding.items())
+            )
+            self._prometheus_selector = "{" + matchers + "}"
             return self._prometheus_selector
         adapter = self.tools._prometheus_adapter
         catalog = await self.call("get_prometheus_labels", {}, adapter.query_labels)
@@ -606,19 +502,23 @@ class QueryRecovery:
         role: str,
     ) -> dict[str, Any]:
         expression = _metric_expression(descriptor, selector)
-        result = await self.call(
-            "query_prometheus",
-            {"promql": expression, "start": start, "end": end},
-            self.tools._prometheus_adapter.query_range,
-            expression,
-            start,
-            end,
-        )
-        result["metric_metadata"] = descriptor
+        result = await self._call_prometheus(expression, start, end, descriptor)
         result["signal_role"] = role
-        result["target_coverage"] = self._target_coverage.get(
+        result.setdefault("target_coverage", self._target_coverage.get(
             "prometheus", {"validated": False, "reason": "selector_not_validated"}
+        ))
+        return result
+
+    async def _call_prometheus(
+        self, expression: str, start: str, end: str, metadata: dict,
+    ) -> dict:
+        arguments = {"promql": expression, "start": start, "end": end}
+        result = await self.call(
+            "query_prometheus", arguments, query_prometheus_observations,
+            self.tools._prometheus_adapter, arguments, self.context, metadata,
         )
+        if result.get("status") == "success" and "target_coverage" in result:
+            self._target_coverage["prometheus"] = result["target_coverage"]
         return result
 
     async def recover_loki(self) -> None:
@@ -633,12 +533,9 @@ class QueryRecovery:
         start, end = coverage["start"], coverage["end"]
         arguments = {"logql": selector, "start": start, "end": end, "limit": self.max_logs}
         result = await self.call(
-            "query_loki", arguments, self.tools._loki_adapter.query_range,
-            selector, start, end, self.max_logs,
+            "query_loki", arguments, query_loki_observations, self.tools._loki_adapter,
+            arguments, self.context, coverage,
         )
-        if result.get("status") == "success" and not loki_result_has_target(result, coverage):
-            result.clear()
-            result.update({"status": "empty", "reason": "no_validated_target_streams"})
         result["signal_role"] = "recovered_target"
         result["target_coverage"] = coverage
 
@@ -669,7 +566,7 @@ class QueryRecovery:
         """Query up to two changing, semantically distinct target signals."""
         if selector is None:
             selector = await self.prometheus_selector()
-        else:
+        elif not self.context.telemetry_catalog_revision_id:
             coverage = _expression_target_coverage(selector, self.context)
             if coverage is None:
                 return
@@ -721,9 +618,8 @@ class QueryRecovery:
         target_coverage = _expression_target_coverage(
             str(arguments.get("promql", "")), self.context
         )
-        if target_coverage is None:
+        if target_coverage is None and not self.context.telemetry_catalog_revision_id:
             return
-        adapter = self.tools._prometheus_adapter
         catalog = await self.metric_catalog()
         metadata = next(
             (item for item in catalog if item.get("name") == match.group(1)),
@@ -734,10 +630,7 @@ class QueryRecovery:
         self.counter_metric = True
         start, end = investigation_window(self.context)
         expression = f"rate({arguments['promql']}[5m])"
-        result = await self.call(
-            "query_prometheus", {"promql": expression, "start": start, "end": end},
-            adapter.query_range, expression, start, end,
-        )
-        result["metric_metadata"] = metadata
+        result = await self._call_prometheus(expression, start, end, metadata)
         result["signal_role"] = "recovered_primary"
-        result["target_coverage"] = target_coverage
+        if target_coverage is not None:
+            result.setdefault("target_coverage", target_coverage)

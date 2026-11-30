@@ -29,6 +29,9 @@ from service.investigator import (
     _select_condition_reference,
 )
 
+_QUERY_START = "2026-11-23T11:30:00Z"
+_QUERY_END = "2026-11-23T11:45:00Z"
+
 
 def tool_call(name, arguments, call_id="call-1"):
     return SimpleNamespace(
@@ -138,8 +141,15 @@ def test_checkpoint_reconstructs_tool_cache_findings_and_resume_message(investig
             (
                 0,
                 "query_prometheus",
-                {"promql": 'up{instance="node-a"}', "start": "s", "end": "e"},
-                {"status": "success", "data": {"result": [{"value": [1, "1"]}]}},
+                {"promql": 'up{instance="node-a"}', "start": _QUERY_START, "end": _QUERY_END},
+                {
+                    "status": "success",
+                    "observation_version": 1,
+                    "observation_window": [1795433400, 1795434300],
+                    "data": {"resultType": "matrix", "result": [
+                        {"metric": {"instance": "node-a"}, "values": [[1795433700, "1"]]},
+                    ]},
+                },
                 12,
             )
         ],
@@ -178,7 +188,7 @@ def test_checkpoint_reconstructs_tool_cache_findings_and_resume_message(investig
     assert state.findings[0].type is EvidenceType.HYPOTHESIS
     signature = investigator._call_signature(
         "query_prometheus",
-        {"promql": 'up{instance="node-a"}', "start": "s", "end": "e"},
+        {"promql": 'up{instance="node-a"}', "start": _QUERY_START, "end": _QUERY_END},
     )
     assert signature in state.seen_calls
     resume = investigator._build_resume_message(state)["content"]
@@ -457,7 +467,7 @@ def test_investigate_executes_tool_then_submits_findings(investigator):
                 tool_calls=[
                     tool_call(
                         "query_prometheus",
-                        {"promql": 'up{target="api"}', "start": "s", "end": "e"},
+                        {"promql": 'up{target="api"}', "start": _QUERY_START, "end": _QUERY_END},
                     )
                 ]
             ),
@@ -465,7 +475,7 @@ def test_investigate_executes_tool_then_submits_findings(investigator):
                 tool_calls=[
                     tool_call(
                         "query_loki",
-                        {"logql": '{service="api"}', "start": "s", "end": "e"},
+                        {"logql": '{service="api"}', "start": _QUERY_START, "end": _QUERY_END},
                     )
                 ]
             ),
@@ -494,13 +504,13 @@ def test_investigate_executes_tool_then_submits_findings(investigator):
     assert findings[0].type is EvidenceType.FACT
     assert "peaked at 1" in findings[0].content
     assert "last queried value was 0" in findings[0].content
-    assert findings[0].source_detail == 'query_prometheus: up{target="api"} [s to e]'
+    assert findings[0].source_detail.startswith('query_prometheus: up{target="api"}')
     assert all(finding.content != "down" for finding in findings)
     investigator.tools._prometheus_adapter.query_range.assert_called_once_with(
-        'up{target="api"}', "s", "e"
+        'up{target="api"}', _QUERY_START, _QUERY_END
     )
     investigator.tools._loki_adapter.query_range.assert_called_once_with(
-        '{service="api"}', "s", "e", 100
+        '{service="api"}', _QUERY_START, _QUERY_END, 100
     )
     assert investigator.llm.chat_completion.call_count == 3
 
@@ -516,7 +526,7 @@ def test_early_submission_is_rejected_until_one_data_query_succeeds(investigator
             "status": "success",
             "data": {
                 "result": [
-                    {"metric": {"scope": "test"}, "values": [[1, "1"]]}
+                    {"metric": {"scope": "test"}, "values": [[1795433700, "1"]]}
                 ]
             },
         }
@@ -557,8 +567,8 @@ def test_early_submission_is_rejected_until_one_data_query_succeeds(investigator
                         "query_prometheus",
                         {
                             "promql": f"metric_from_discovered_schema_{forced_prometheus_calls}",
-                            "start": "s",
-                            "end": "e",
+                            "start": _QUERY_START,
+                            "end": _QUERY_END,
                         },
                     )
                 ]
@@ -568,7 +578,10 @@ def test_early_submission_is_rejected_until_one_data_query_succeeds(investigator
                 tool_calls=[
                     tool_call(
                         "query_loki",
-                        {"logql": '{schema_key="validated"}', "start": "s", "end": "e"},
+                        {
+                            "logql": '{schema_key="validated"}',
+                            "start": _QUERY_START, "end": _QUERY_END,
+                        },
                     )
                 ]
             )
@@ -644,7 +657,7 @@ def test_untrusted_annotation_cannot_bypass_query_or_causal_gates(investigator):
                 "result": [
                     {
                         "metric": {"scope": "target-a"},
-                        "values": [[1, "12"], [2, "18"]],
+                        "values": [[1795600800, "12"], [1795600860, "18"]],
                     }
                 ]
             },
@@ -682,8 +695,8 @@ def test_untrusted_annotation_cannot_bypass_query_or_causal_gates(investigator):
                         "query_prometheus",
                         {
                             "promql": f"observed_signal_{forced_queries}",
-                            "start": "s",
-                            "end": "e",
+                            "start": "2026-11-25T09:55:00Z",
+                            "end": "2026-11-25T10:10:00Z",
                         },
                     )
                 ]
@@ -759,7 +772,7 @@ def test_repeated_discovery_is_redirected_to_real_data_queries(investigator):
             "status": "success",
             "data": {
                 "result": [
-                    {"metric": {"scope": "test"}, "values": [[1, "1"]]}
+                    {"metric": {"scope": "test"}, "values": [[1795433700, "1"]]}
                 ]
             },
         }
@@ -799,8 +812,8 @@ def test_repeated_discovery_is_redirected_to_real_data_queries(investigator):
                         "query_prometheus",
                         {
                             "promql": f"validated_metric_{forced_prometheus_calls}",
-                            "start": "s",
-                            "end": "e",
+                            "start": _QUERY_START,
+                            "end": _QUERY_END,
                         },
                     )
                 ]
@@ -810,7 +823,7 @@ def test_repeated_discovery_is_redirected_to_real_data_queries(investigator):
                 tool_calls=[
                     tool_call(
                         "query_loki",
-                        {"logql": '{validated="value"}', "start": "s", "end": "e"},
+                        {"logql": '{validated="value"}', "start": _QUERY_START, "end": _QUERY_END},
                     )
                 ]
             )
@@ -884,12 +897,18 @@ def test_investigate_handles_large_tool_result_without_invalid_json(investigator
     investigator._get_incident_context = MagicMock(
         return_value=IncidentContext("inc", "API Down", affected_services=["api"])
     )
-    investigator.tools.query_prometheus = MagicMock(return_value={"data": "x" * 500})
+    investigator.tools._prometheus_adapter.query_range = AsyncMock(return_value={
+        "status": "success",
+        "data": {"result": [{
+            "metric": {"target": "api", "description": "x" * 500},
+            "values": [[1795433700, "1"], [1795434000, "0"]],
+        }]},
+    })
     investigator.llm.chat_completion = MagicMock(
         return_value=response(
             tool_calls=[tool_call(
                 "query_prometheus",
-                {"promql": 'up{target="api"}', "start": "s", "end": "e"},
+                {"promql": 'up{target="api"}', "start": _QUERY_START, "end": _QUERY_END},
             )]
         )
     )
@@ -1165,7 +1184,7 @@ def test_deadline_reserve_forces_submission_instead_of_losing_the_run(investigat
                 "result": [
                     {
                         "metric": {"target": "api"},
-                        "values": [[1, "25"], [2, "10"]],
+                        "values": [[1795433700, "25"], [1795434000, "10"]],
                     }
                 ]
             },
@@ -1208,12 +1227,12 @@ def test_deadline_reserve_forces_submission_instead_of_losing_the_run(investigat
                 tool_calls=[
                     tool_call(
                         "query_prometheus",
-                        {"promql": 'up{target="api"}', "start": "s", "end": "e"},
+                        {"promql": 'up{target="api"}', "start": _QUERY_START, "end": _QUERY_END},
                         "prom-required",
                     ),
                     tool_call(
                         "query_loki",
-                        {"logql": '{service="api"}', "start": "s", "end": "e"},
+                        {"logql": '{service="api"}', "start": _QUERY_START, "end": _QUERY_END},
                         "loki-required",
                     ),
                 ]
@@ -1222,7 +1241,7 @@ def test_deadline_reserve_forces_submission_instead_of_losing_the_run(investigat
             tool_calls=[
                 tool_call(
                     "query_prometheus",
-                    {"promql": f"metric_{auto_turn}", "start": "s", "end": "e"},
+                    {"promql": f"metric_{auto_turn}", "start": _QUERY_START, "end": _QUERY_END},
                 )
             ]
         )
@@ -1695,12 +1714,13 @@ async def test_loki_drops_response_with_an_unmatched_stream(investigator):
     )
     investigator.tools._loki_adapter.query_range = AsyncMock(return_value={
         "status": "success", "data": {"result": [{
-            "stream": {"vendor_scope": "beta"}, "values": [["1", "unrelated log"]],
+            "stream": {"vendor_scope": "beta"},
+            "values": [["1795433700000000000", "unrelated log"]],
         }]},
     })
 
     result, _, _ = await investigator._execute_tool(
-        "query_loki", {"logql": '{vendor_scope="alpha"}', "start": "s", "end": "e"},
+        "query_loki", {"logql": '{vendor_scope="alpha"}', "start": _QUERY_START, "end": _QUERY_END},
         context=context,
     )
 

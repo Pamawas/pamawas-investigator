@@ -308,10 +308,11 @@ def test_weak_model_run_recovers_queries_and_keeps_actions(investigator):
     investigator.llm.chat_completion = MagicMock(side_effect=[
         response(tool_calls=[tool_call("query_prometheus", {
             "promql": 'vendor_activity_seconds_total{metric_scope="alpha-target"}',
-            "start": "s", "end": "e",
+            "start": "2026-11-23T11:30:10Z", "end": "2026-11-23T11:45:10Z",
         })]),
         response(tool_calls=[tool_call("query_loki", {
-            "logql": '{metric_job="metrics-job"}', "start": "s", "end": "e",
+            "logql": '{metric_job="metrics-job"}',
+            "start": "2026-11-23T11:30:10Z", "end": "2026-11-23T11:45:10Z",
         })]),
         response(tool_calls=[tool_call("submit_findings", {"findings": [
             {"type": "hypothesis", "source": "loki", "confidence": 0.6,

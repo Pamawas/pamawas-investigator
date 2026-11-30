@@ -156,3 +156,50 @@ async def test_retries_reuse_the_pinned_prompt_and_policy_versions(investigator)
     assert [call.args for call in persistence.load_investigation_policies.call_args_list] == [
         (), ([["queue", 1]],), ([["queue", 1]],),
     ]
+
+
+@pytest.mark.asyncio
+async def test_v26_retry_restores_the_pinned_prompt_and_drops_legacy_samples(investigator):
+    context = incident()
+    condition = Finding(EvidenceType.UNKNOWN, "Source gap", EvidenceSource.SYSTEM, 0.0)
+    snapshot = build_context_snapshot(
+        context, condition, prompt_version="pamawas-investigator-v26",
+        incident_budget=8192, checkpoint_budget=4096,
+    )
+    persistence = investigator.persistence = MagicMock()
+    persistence.load_run_checkpoint.return_value = {
+        "run_id": "irun_v26", "status": "running", "run_kind": "investigation",
+        "prompt_version": "pamawas-investigator-v26", "has_prompt_audit": True,
+        "last_audited_turn": "2",
+        "tool_executions": [
+            (0, "query_prometheus", {"promql": "queue_depth"}, {
+                "status": "success", "data": {"result": [
+                    {"metric": {"scope": "alpha  queue"}, "values": ["<max-depth>"]},
+                ]},
+            }, 1),
+        ],
+    }
+    persistence.load_prompt_snapshot.return_value = json.loads(json.dumps(snapshot))
+    persistence.load_pinned_telemetry_catalog.return_value = {
+        "revision_id": context.telemetry_catalog_revision_id,
+        "content_hash": context.telemetry_catalog_content_hash,
+        "catalog": context.telemetry_catalog,
+    }
+    persistence.load_investigation_policies.return_value = ()
+    investigator._get_incident_context = MagicMock()
+
+    async def capture(*, state, context, **_):
+        messages = investigator._initial_prompt_messages(state, context, False)
+        assert "Queue saturation" in messages[1]["content"]
+        assert "prometheus_required_matchers" not in messages[2]["content"]
+        assert state.turn_count == 2
+        assert state.prompt_context_audit["context_snapshot_hash"] == snapshot["context_hash"]
+        assert state.prompt_context_audit["prompt_builder_version"] == "pamawas-investigator-v26"
+        assert state.tool_calls[0].result["reason"] == "legacy_telemetry_checkpoint"
+        assert state.seen_calls == {}
+        return state.findings
+
+    investigator._run_investigation_loop = capture
+    await investigator.investigate_async(context.incident_id, "retry", "irun_v26")
+    investigator._get_incident_context.assert_not_called()
+    persistence.pin_prompt_snapshot.assert_not_called()

@@ -64,9 +64,9 @@ def build_context_snapshot(
         coverage = {"validated": False, "reason": "validated_target_omitted_by_context_limits"}
     catalog, decisions = catalog_prompt(replace(context, loki_target_coverage=coverage), rendered)
     reference = context.condition_ref
+    # ConditionReference already bounds its labels. Keep the full source
+    # binding for admission even when the model's context omits some labels.
     reference_data = reference.to_dict() if reference else None
-    if reference_data is not None:
-        reference_data["labels"] = typed["authoritative_condition"].get("labels", {})
     document = {
         "versions": {
             "snapshot": SNAPSHOT_SCHEMA,

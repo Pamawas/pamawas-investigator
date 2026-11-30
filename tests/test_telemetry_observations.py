@@ -1,0 +1,252 @@
+import json
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from models import (
+    ConditionReference,
+    EvidenceSource,
+    EvidenceType,
+    IncidentContext,
+    InvestigationState,
+    ToolResult,
+)
+from service.investigator import (
+    PROMPT_VERSION,
+    _finalize_findings,
+    _logs_from_tool_calls,
+    _metrics_from_tool_calls,
+)
+from service.persistence import InvestigationPersistence
+from service.telemetry_observations import MAX_OBSERVATION_BYTES, admitted_observations
+
+_START = "2026-11-23T11:30:00Z"
+_END = "2026-11-23T11:45:00Z"
+_SAMPLE = 1795433700
+
+
+def _incident(title, labels, metrics, **kwargs):
+    return IncidentContext(
+        "inc_telemetry", title, started_at="2026-11-23T11:35:00Z", resolved_at=_END,
+        telemetry_catalog_revision_id="tcr_test",
+        telemetry_catalog={"prometheus": metrics},
+        condition_ref=ConditionReference(
+            1, "grafana", "grafana", "alert_rule", "source-rule", "source-instance",
+            labels=labels,
+        ),
+        **kwargs,
+    )
+
+
+async def _query(investigator, context, expression):
+    result, _, _ = await investigator._execute_tool(
+        "query_prometheus", {"promql": expression, "start": _START, "end": _END}, context=context,
+    )
+    return result
+
+
+@pytest.mark.asyncio
+async def test_postgresql_rejects_mysql_even_with_exact_postgresql_matchers(investigator):
+    scope = {"instance": "last-labs", "job": "postgres", "datname": "app", "queryid": "42"}
+    expr = 'pg_stat_query_seconds{instance="last-labs",job="postgres",datname="app",queryid="42"}'
+    context = _incident(
+        "PostgreSQL Slow Database Query", {**scope, "component": "postgresql"},
+        {"mysql_global_status_query_time": {"help": "Database query time"}},
+        affected_services=["last-labs"],
+        events=[
+            {"expression": expr, "labels": scope},
+            {
+                "expression": 'mysql_global_status_query_time{instance="last-labs",job="mysql"}',
+                "labels": {**scope, "job": "mysql"},
+            },
+        ],
+    )
+    adapter = investigator.tools._prometheus_adapter
+    adapter.query_range = AsyncMock(return_value={
+        "status": "success", "data": {"result": [
+            {"metric": {**scope, "__name__": "pg_stat_query_seconds"}, "values": [[_SAMPLE, "2"]]},
+            {"metric": {**scope, "queryid": "99"}, "values": [[_SAMPLE, "3000"]]},
+        ]},
+    })
+
+    for proposed in (
+        'mysql_global_status_query_time{instance="last-labs"}',
+        expr.replace("pg_stat_query_seconds", "mysql_global_status_query_time"),
+    ):
+        result = await _query(investigator, context, proposed)
+        assert result["reason"] == "prometheus_metric_outside_incident_domain"
+    assert (await _query(
+        investigator, context, 'pg_stat_query_seconds{instance="last-labs",job="postgres"}',
+    ))["reason"] == "prometheus_selector_outside_source_instance"
+    adapter.query_range.assert_not_awaited()
+
+    result = await _query(investigator, context, expr)
+    assert [row["values"] for row in result["data"]["result"]] == [[[_SAMPLE, "2.0"]]]
+
+
+@pytest.mark.asyncio
+async def test_ceph_requires_the_exact_osd_and_cluster_in_every_branch(investigator):
+    labels = {"ceph_daemon": "osd.4", "cluster": "storage-a"}
+    context = _incident(
+        "Ceph OSD High Latency", labels,
+        {"ceph_osd_apply_latency_ms": {}, "ceph_osd_commit_latency_ms": {}},
+        affected_services=["ceph"],
+    )
+    left = 'ceph_osd_apply_latency_ms{ceph_daemon="osd.4",cluster="storage-a"}'
+    right = 'ceph_osd_commit_latency_ms{ceph_daemon="osd.4",cluster="storage-a"}'
+    adapter = investigator.tools._prometheus_adapter
+    adapter.query_range = AsyncMock(return_value={
+        "status": "success", "data": {"result": [{"metric": {}, "values": [[_SAMPLE, "12"]]}]},
+    })
+
+    for invalid in (
+        right.replace('"osd.4"', '"osd.7"'), right.replace('cluster="storage-a"', 'cluster=~".*"'),
+        "ceph_osd_commit_latency_ms", right.replace('"osd.4"', '"osd.4"} @ 1795433700 {'),
+        'vector(1)', right.replace('ceph_daemon="osd.4"', 'ceph_daemon=~"osd.4|osd.7"'),
+    ):
+        result = await _query(investigator, context, f"sum({left} or {invalid})")
+        assert result["status"] == "error"
+    adapter.query_range.assert_not_awaited()
+
+    assert (await _query(investigator, context, f"sum({left} or {right})"))["status"] == "success"
+    assert (await _query(investigator, context, left))["status"] == "empty"
+
+
+@pytest.mark.asyncio
+async def test_grafana_fact_excludes_healthy_replicas_and_nonincident_samples(
+    investigator, monkeypatch,
+):
+    cutoff = datetime(2026, 11, 23, 11, 40, 26, 123456, tzinfo=UTC)
+    monkeypatch.setattr(
+        "service.telemetry_queries.datetime", MagicMock(now=MagicMock(return_value=cutoff)),
+    )
+    labels = {
+        "job": "grafana", "instance": "10.41.79.158:3000", "pod": "grafana-58dff966cc-h9sc5",
+    }
+    context = _incident("Prometheus Target Down", labels, {"up": {}}, affected_services=["grafana"])
+    adapter = investigator.tools._prometheus_adapter
+    adapter.query_range = AsyncMock(return_value={
+        "status": "success", "data": {"result": [
+            {"metric": {**labels, "pod": "healthy"}, "values": [[_SAMPLE, "1"]]},
+            {"metric": {**labels, "instance": "10.41.79.159:3000"}, "values": [[_SAMPLE, "1"]]},
+            {"metric": labels, "values": [
+                [_SAMPLE - 301, "80"],
+                [_SAMPLE, "0"],
+                [cutoff.timestamp() + 1, "90"],
+            ]},
+        ]},
+    })
+    arguments = {
+        "promql": 'up{job="grafana",instance="10.41.79.158:3000",pod="grafana-58dff966cc-h9sc5"}',
+        "start": "2026-11-23T11:00:00Z", "end": _END,
+    }
+
+    result, _, _ = await investigator._execute_tool("query_prometheus", arguments, context=context)
+    calls = [ToolResult("query_prometheus", arguments, result, 1)]
+    findings = _finalize_findings([], calls, context, context.incident_id, False)
+
+    assert arguments["start"] == "2026-11-23T11:30:00+00:00"
+    assert arguments["end"] == cutoff.isoformat()
+    adapter.query_range.assert_awaited_once_with(
+        arguments["promql"], arguments["start"], arguments["end"],
+    )
+    assert [metric.value for metric in _metrics_from_tool_calls(calls)] == [0]
+    fact = next(finding for finding in findings if finding.source is EvidenceSource.PROMETHEUS)
+    assert fact.type is EvidenceType.FACT
+    assert "last queried value was 0" in fact.content
+
+
+@pytest.mark.asyncio
+async def test_telemetry_replays_facts_units_and_links_after_checkpoint_round_trip(
+    investigator, cursor, monkeypatch,
+):
+    cutoff = datetime(2026, 11, 23, 11, 40, 26, 123456, tzinfo=UTC)
+    monkeypatch.setattr(
+        "service.telemetry_queries.datetime", MagicMock(now=MagicMock(return_value=cutoff)),
+    )
+    context = _incident(
+        "Worker Queue Saturation", {"scope": "worker-a"},
+        {"queue_wait_seconds": {"type": "gauge", "unit": "seconds"}},
+        affected_services=["worker-a"],
+        loki_target_coverage={
+            "validated": True, "label": "scope", "value": "worker-a",
+            "selector": '{scope="worker-a"}', "start": _START, "end": _END,
+        },
+    )
+    investigator.tools._prometheus_adapter.query_range = AsyncMock(return_value={
+        "status": "success", "data": {"result": [{
+            "metric": {"scope": "worker-a"}, "values": [[_SAMPLE, "3"], [_SAMPLE + 60, "5"]],
+        }]},
+    })
+    investigator.tools._loki_adapter.query_range = AsyncMock(return_value={
+        "status": "success", "data": {"result": [{
+            "stream": {"scope": "worker-a"}, "values": [
+                ["1795433701000000000", "worker restarted after queue timeout"],
+                ["1795434026123456001", "Future error after cutoff"],
+            ],
+        }]},
+    })
+    connection = MagicMock()
+    connection.cursor.return_value = cursor
+    persistence = InvestigationPersistence(database_url="")
+    monkeypatch.setattr(persistence, "_get_connection", lambda: connection)
+    monkeypatch.setattr(persistence, "_put_connection", lambda _: None)
+    investigator.persistence = persistence
+    calls = []
+    stored_tools = []
+    for provider, argument in (
+        ("query_prometheus", {"promql": 'queue_wait_seconds{scope="worker-a"}'}),
+        ("query_loki", {"logql": '{scope="worker-a"}'}),
+    ):
+        arguments = {**argument, "start": _START, "end": _END}
+        result, _, _ = await investigator._execute_tool(provider, arguments, context=context)
+        calls.append(ToolResult(provider, arguments, result, 7))
+        persistence.insert_tool_execution(
+            "irun_replay", len(stored_tools), provider, arguments, result, "success", 7,
+        )
+        _, _, sequence, tool, args_json, result_json, _, _, duration, _ = (
+            cursor.execute.call_args.args[1]
+        )
+        assert "<max-depth>" not in result_json
+        stored_tools.append((
+            sequence, tool, json.loads(args_json), json.loads(result_json), duration,
+        ))
+
+    cursor.fetchone.return_value = (
+        "irun_replay", "running", "investigation", "tcr_test", PROMPT_VERSION,
+        True, 10, "2",
+    )
+    cursor.fetchall.side_effect = [stored_tools, []]
+    state = InvestigationState(
+        incident_id=context.incident_id, request_key_hash="replay", findings=[], tool_calls=[],
+    )
+    assert investigator._hydrate_state_from_checkpoint(state, "investigation") == "running"
+
+    live = _finalize_findings([], calls, context, context.incident_id, False)
+    replay = _finalize_findings([], state.tool_calls, context, context.incident_id, False)
+    assert [finding.to_dict() for finding in replay] == [finding.to_dict() for finding in live]
+    assert any("5 seconds" in finding.content for finding in replay)
+    assert any("Worker restarted after queue timeout" in finding.content for finding in replay)
+    assert len(_logs_from_tool_calls(state.tool_calls)) == 1
+    verdict = next(finding for finding in replay if finding.type is EvidenceType.UNKNOWN)
+    assert verdict.supports_evidence == [0, 1]
+
+
+def test_checkpoint_budget_preserves_whole_sample_pairs():
+    result = admitted_observations(
+        {"status": "success", "data": {"result": [
+            {"metric": {"scope": f"worker-{index}"}, "values": [
+                [_SAMPLE + tick, "3"] for tick in range(50)
+            ]}
+            for index in range(100)
+        ]}},
+        "prometheus", (_SAMPLE, _SAMPLE + 49), lambda _: True,
+    )
+    summary = InvestigationPersistence(database_url="")._summarize_result(result)
+    assert len(json.dumps(summary).encode()) <= MAX_OBSERVATION_BYTES
+    assert summary["observations_omitted"] > 0
+    for row in summary["data"]["result"]:
+        assert row["values"][0] == [_SAMPLE, "3.0"]
+        assert row["values"][-1] == [_SAMPLE + 49, "3.0"]
+

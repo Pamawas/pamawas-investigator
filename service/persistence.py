@@ -14,6 +14,7 @@ import psycopg2.extras
 import psycopg2.pool
 
 from models import Finding, InvestigationPolicy, LogEntry, Metric
+from service.telemetry_observations import OBSERVATION_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -1529,7 +1530,6 @@ class InvestigationPersistence:
         duration_ms: int,
     ) -> str:
         """Insert a tool execution record."""
-        conn = self._get_connection()
         exec_id = f"texec_{uuid.uuid4().hex[:26].upper()}"
         now = datetime.now(UTC)
 
@@ -1539,6 +1539,7 @@ class InvestigationPersistence:
         result_summary = self._summarize_result(result)
         result_hash = self._hash_result(result)
 
+        conn = self._get_connection()
         try:
             with conn.cursor() as cursor:
                 cursor.execute(
@@ -1725,6 +1726,8 @@ class InvestigationPersistence:
 
     def _summarize_result(self, result: dict[str, Any]) -> dict[str, Any]:
         """Create a bounded summary of tool result for durable resume state."""
+        if result.get("observation_version") == OBSERVATION_VERSION:
+            return self._summarize_observations(result)
         summary = {}
         for k, v in result.items():
             if k in ("status", "error", "data", "result"):
@@ -1762,6 +1765,25 @@ class InvestigationPersistence:
             "truncated": True,
             "summary": "Provider result exceeded the durable checkpoint limit.",
         }
+
+    def _summarize_observations(self, result: dict[str, Any]) -> dict[str, Any]:
+        # The telemetry boundary already bounds data at complete observation
+        # boundaries. Recursing through sample pairs here destroys replay.
+        fields = (
+            "status", "reason", "data", "observation_version", "observation_window",
+            "observations_omitted", "metric_metadata", "target_coverage", "signal_role",
+            "counter_only",
+        )
+        summary = {key: result[key] for key in fields if key in result}
+        if (audit := result.get("_candidate_selection_audit")) is not None:
+            summary["_candidate_selection_audit"] = self._bound_summary_value(
+                audit, list_limit=25, string_limit=512
+            )
+            if len(json.dumps(summary).encode()) > self.MAX_RESULT_SUMMARY_BYTES:
+                del summary["_candidate_selection_audit"]
+        if len(json.dumps(summary, allow_nan=False).encode()) > self.MAX_RESULT_SUMMARY_BYTES:
+            raise RuntimeError("Admitted telemetry exceeded its durable checkpoint budget")
+        return summary
 
     def _hash_result(self, result: dict[str, Any]) -> str:
         """Create a hash of the result for deduplication."""
