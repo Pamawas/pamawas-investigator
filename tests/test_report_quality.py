@@ -34,8 +34,10 @@ from service.prometheus_admission import scoped_alert_expression
 @pytest.mark.parametrize(
     "incident_id, title, identity_label, target, measurement, metric_name, at",
     [
-        ("inc_0b16e879", "PostgreSQL Slow Query", "instance", "postgres-0", "2.17 seconds/query", None,
-         "2026-12-02T05:14:40+00:00"),
+        (
+            "inc_0b16e879", "PostgreSQL Slow Query", "instance", "postgres-0",
+            "2.17 seconds/query", None, "2026-12-02T05:14:40+00:00",
+        ),
         ("inc_4cbc65e6", "Ceph OSD High Latency", "ceph_daemon", "osd.0", "400.45 ms",
          "ceph_osd_apply_latency_ms", "2026-12-02T05:15:20+00:00"),
     ],

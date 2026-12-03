@@ -4267,7 +4267,9 @@ class PamawasInvestigator:
                             "Investigation ended because an internal processing error occurred."
                         ),
                         source=EvidenceSource.SYSTEM,
-                        source_detail=safe_error_code or f"internal error class: {type(e).__name__}",
+                        source_detail=(
+                            safe_error_code or f"internal error class: {type(e).__name__}"
+                        ),
                         confidence=0.0,
                     )
                 )

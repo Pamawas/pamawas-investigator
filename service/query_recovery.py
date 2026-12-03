@@ -441,8 +441,10 @@ class QueryRecovery:
         self._target_coverage: dict[str, dict[str, Any]] = {}
         self._metric_catalog: list[dict[str, Any]] | None = None
         self._prometheus_results = {
-            key: call.result for call in prior_calls
-            if call.tool_name == "query_prometheus" and (key := prometheus_query_key(call.arguments))
+            key: call.result
+            for call in prior_calls
+            if call.tool_name == "query_prometheus"
+            and (key := prometheus_query_key(call.arguments))
         }
 
     async def call(self, name: str, arguments: dict, method, *args) -> dict[str, Any]:
@@ -651,6 +653,17 @@ class QueryRecovery:
                 break
         await self.recover_related_prometheus(selector, excluded_names)
 
+    async def _related_prometheus_selector(self, selector: str | None) -> str | None:
+        """Resolve a selector and validate supplied scope for runs without a pinned catalog."""
+        if selector is None:
+            return await self.prometheus_selector()
+        if not self.context.telemetry_catalog_revision_id:
+            coverage = _expression_target_coverage(selector, self.context)
+            if coverage is None:
+                return None
+            self._target_coverage["prometheus"] = coverage
+        return selector
+
     async def recover_related_prometheus(
         self,
         selector: str | None = None,
@@ -660,13 +673,7 @@ class QueryRecovery:
         primary_needed: bool = False,
     ) -> None:
         """Query up to two changing, semantically distinct target signals."""
-        if selector is None:
-            selector = await self.prometheus_selector()
-        elif not self.context.telemetry_catalog_revision_id:
-            coverage = _expression_target_coverage(selector, self.context)
-            if coverage is None:
-                return
-            self._target_coverage["prometheus"] = coverage
+        selector = await self._related_prometheus_selector(selector)
         if selector is None:
             return
         excluded = set(excluded_names or ())

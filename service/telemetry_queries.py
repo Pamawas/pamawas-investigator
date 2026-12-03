@@ -118,7 +118,9 @@ def _structured_log_observation(line: str, keys: set[str], target: str) -> str |
                         f"{name}={number}" for name, number in sorted(record.items())
                         if type(number) in (int, float) and abs(number) <= 1e18
                         and math.isfinite(number) and len(name) <= 64
-                        and any(term in _field_key(name) for term in ("duration", "latency", "status"))
+                        and any(
+                            term in _field_key(name) for term in ("duration", "latency", "status")
+                        )
                     ]
                     observation = f"Structured log matched {key}={target}"
                     return ". ".join([observation, *measurements[:3]])

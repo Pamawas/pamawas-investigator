@@ -5,8 +5,19 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from models import ConditionReference, EvidenceSource, EvidenceType, Finding, IncidentContext, ToolResult
-from service.investigator import _ensure_causal_verdict_for_mode, _finalize_findings, _ground_findings_in_data_queries
+from models import (
+    ConditionReference,
+    EvidenceSource,
+    EvidenceType,
+    Finding,
+    IncidentContext,
+    ToolResult,
+)
+from service.investigator import (
+    _ensure_causal_verdict_for_mode,
+    _finalize_findings,
+    _ground_findings_in_data_queries,
+)
 from service.query_recovery import QueryRecovery, loki_target_coverage
 
 
@@ -120,11 +131,17 @@ async def test_structured_loki_records_require_exact_identity(
     assert "duration_ms=6590" in points[0][1]
     assert "/private" not in points[0][1]
 
-    false_claim = Finding(EvidenceType.UNKNOWN, "Loki has no log coverage for this target.",
-                          EvidenceSource.SYSTEM, 0.0)
-    findings = _finalize_findings([false_claim], recovery.calls, context, context.incident_id, False)
-    assert any(finding.type is EvidenceType.FACT and finding.source is EvidenceSource.LOKI
-               for finding in findings)
+    false_claim = Finding(
+        EvidenceType.UNKNOWN, "Loki has no log coverage for this target.",
+        EvidenceSource.SYSTEM, 0.0,
+    )
+    findings = _finalize_findings(
+        [false_claim], recovery.calls, context, context.incident_id, False,
+    )
+    assert any(
+        finding.type is EvidenceType.FACT and finding.source is EvidenceSource.LOKI
+        for finding in findings
+    )
     assert false_claim not in findings
 
 
@@ -141,7 +158,10 @@ async def test_recovery_reuses_equivalent_prometheus_query(investigator):
         "promql": 'up { instance = "node-a" }',
         "start": "2026-12-01T13:24:40+07:00", "end": "2026-12-01T13:30:40+07:00",
     }
-    assert await recovery._call_prometheus(repeated["promql"], repeated["start"], repeated["end"]) == result
+    repeated_result = await recovery._call_prometheus(
+        repeated["promql"], repeated["start"], repeated["end"],
+    )
+    assert repeated_result == result
     assert investigator._call_signature("query_prometheus", repeated) == (
         investigator._call_signature("query_prometheus", prior.arguments)
     )
