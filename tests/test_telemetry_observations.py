@@ -12,6 +12,7 @@ from models import (
     InvestigationState,
     ToolResult,
 )
+from service.evidence_summary import metric_observations
 from service.investigator import (
     PROMPT_VERSION,
     _finalize_findings,
@@ -19,7 +20,11 @@ from service.investigator import (
     _metrics_from_tool_calls,
 )
 from service.persistence import InvestigationPersistence
-from service.telemetry_observations import MAX_OBSERVATION_BYTES, admitted_observations
+from service.telemetry_observations import (
+    MAX_OBSERVATION_BYTES,
+    OBSERVATION_VERSION,
+    admitted_observations,
+)
 
 _START = "2026-11-23T11:30:00Z"
 _END = "2026-11-23T11:45:00Z"
@@ -111,6 +116,52 @@ async def test_ceph_requires_the_exact_osd_and_cluster_in_every_branch(investiga
 
     assert (await _query(investigator, context, f"sum({left} or {right})"))["status"] == "success"
     assert (await _query(investigator, context, left))["status"] == "empty"
+
+
+@pytest.mark.asyncio
+async def test_prometheus_rejects_counter_functions_on_gauges(investigator):
+    gauge = 'ceph_osd_apply_latency_ms{scope="osd.2"}'
+    counter = 'ceph_osd_operations_total{scope="osd.2"}'
+    context = _incident(
+        "Ceph OSD High Latency", {"scope": "osd.2"},
+        {
+            "ceph_osd_apply_latency_ms": {"type": "gauge", "unit": "ms"},
+            "ceph_osd_operations_total": {"type": "counter"},
+        },
+        affected_services=["osd.2"],
+    )
+    adapter = investigator.tools._prometheus_adapter
+    adapter.query_range = AsyncMock(return_value={
+        "status": "success", "data": {"result": [{
+            "metric": {"scope": "osd.2"}, "values": [[_SAMPLE, "796"]],
+        }]},
+    })
+    for function in ("rate", "irate", "increase", "resets"):
+        result = await _query(investigator, context, f"max({function}({gauge}[5m]))")
+        assert result["reason"] == "prometheus_counter_function_on_gauge"
+    adapter.query_range.assert_not_awaited()
+
+    result = await _query(investigator, context, f"max({gauge})")
+    assert "796 ms" in metric_observations(result, str, f"max({gauge})", context)
+    assert (await _query(
+        investigator, context, f"rate({counter}[5m]) / {gauge}",
+    ))["status"] == "success"
+    assert adapter.query_range.await_count == 2
+
+
+def test_checkpoint_gauge_rate_cannot_supply_evidence(investigator):
+    expression = 'rate(ceph_osd_apply_latency_ms{scope="osd.2"}[5m])'
+    result = {
+        "status": "success",
+        "observation_version": OBSERVATION_VERSION,
+        "metric_metadata": {"name": "ceph_osd_apply_latency_ms", "type": "gauge", "unit": "ms"},
+        "data": {"result": [{"metric": {"scope": "osd.2"}, "values": [[_SAMPLE, "9.73"]]}]},
+    }
+    restored = investigator._checkpoint_result("query_prometheus", {"promql": expression}, result)
+    assert restored == {
+        "status": "unavailable", "reason": "prometheus_counter_function_on_gauge", "_private": True,
+    }
+    assert metric_observations(result, str, expression) == ""
 
 
 @pytest.mark.asyncio

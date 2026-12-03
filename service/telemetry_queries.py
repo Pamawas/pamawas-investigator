@@ -7,8 +7,10 @@ from datetime import UTC, datetime
 
 from models import IncidentContext
 from service.prometheus_admission import (
+    COUNTER_FUNCTION_ON_GAUGE,
     PrometheusAdmissionError,
     admit_prometheus_query,
+    counter_function_uses_gauge,
     normalized_promql,
     source_prometheus_scope,
 )
@@ -26,16 +28,25 @@ def _query_bounds(arguments: dict, context: IncidentContext | None) -> tuple[flo
         return {"status": "error", "reason": "invalid_telemetry_window", "error": str(exc)}
 
 
-def prometheus_query_key(arguments: dict) -> tuple[str, str, str] | None:
+def prometheus_query_key(
+    arguments: dict,
+    context: IncidentContext | None = None,
+    *,
+    now: datetime | None = None,
+) -> tuple[str, str, str] | None:
+    """Use the effective window for a lookup and the recorded window for a stored result."""
     expression = arguments.get("promql")
     if not isinstance(expression, str):
         return None
     try:
+        if now is not None:
+            arguments = dict(arguments)
+            bound_query_window(arguments, context, now)
         start, end = (
             parse_time(arguments.get(key)).astimezone(UTC).isoformat()
             for key in ("start", "end")
         )
-    except ValueError:
+    except (KeyError, ValueError):
         return None
     return normalized_promql(expression), start, end
 
@@ -47,12 +58,20 @@ async def query_prometheus_observations(
     admission = None
     # The full investigation path always pins a catalog. Standalone adapter
     # callers and historical verification helpers may have no incident scope.
-    if context is not None and context.telemetry_catalog_revision_id:
-        try:
+    try:
+        if context is not None and context.telemetry_catalog_revision_id:
             admission = admit_prometheus_query(expression, context)
-        except PrometheusAdmissionError as exc:
-            return {"status": "error", "reason": exc.reason,
-                    "required_matchers": source_prometheus_scope(context)}
+        if counter_function_uses_gauge(expression, metadata):
+            raise PrometheusAdmissionError(COUNTER_FUNCTION_ON_GAUGE)
+    except PrometheusAdmissionError as exc:
+        result = {
+            "status": "error",
+            "reason": exc.reason,
+            "required_matchers": source_prometheus_scope(context) if context else {},
+        }
+        if exc.reason == COUNTER_FUNCTION_ON_GAUGE:
+            result["error"] = "Query the gauge directly or use a function that accepts gauges."
+        return result
 
     bounds = _query_bounds(arguments, context)
     if isinstance(bounds, dict):

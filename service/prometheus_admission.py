@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import pairwise
 
@@ -24,6 +25,8 @@ _COMPARISONS = frozenset({"<", ">", "<=", ">=", "==", "!="})
 _FORBIDDEN_FUNCTIONS = frozenset({
     "info", "label_join", "label_replace", "label_values", "scalar", "time", "vector",
 })
+_COUNTER_FUNCTIONS = frozenset({"increase", "irate", "rate", "resets"})
+COUNTER_FUNCTION_ON_GAUGE = "prometheus_counter_function_on_gauge"
 _AGGREGATIONS = frozenset({
     "sum", "count", "min", "max", "avg", "group", "quantile", "stddev", "stdvar",
     "count_values", "topk", "bottomk", "limitk", "limit_ratio",
@@ -171,6 +174,45 @@ def _selectors(tokens: list[str], *, allow_bare: bool = False) -> list[_Selector
             raise PrometheusAdmissionError("invalid_promql_selector")
         pos += 1
     return selectors
+
+
+def _counter_function_metrics(tokens: list[str]) -> Iterator[str]:
+    """Find selectors inside counter function calls, including nested expressions."""
+    depth = start = 0
+    for pos, token in enumerate(tokens):
+        if token == "(":
+            if depth == 0:
+                if pos == 0 or tokens[pos - 1] not in _COUNTER_FUNCTIONS:
+                    continue
+                start = pos + 1
+            depth += 1
+        elif token == ")" and depth:
+            depth -= 1
+            if depth == 0:
+                yield from (selector.metric for selector in _selectors(
+                    tokens[start:pos], allow_bare=True,
+                ))
+
+
+def _is_gauge(metadata: dict | None) -> bool:
+    return isinstance(metadata, dict) and str(metadata.get("type") or "").lower() in {
+        "gauge", "gaugehistogram", "gauge_histogram",
+    }
+
+
+def counter_function_uses_gauge(expression: str, metadata: dict | None) -> bool:
+    """Check a query against the metadata carried with a single-metric result."""
+    if not _is_gauge(metadata):
+        return False
+    try:
+        tokens = _tokens(expression)
+        operands = set(_counter_function_metrics(tokens))
+        if name := (metadata or {}).get("name"):
+            return name in operands
+        metrics = {selector.metric for selector in _selectors(tokens, allow_bare=True)}
+        return len(metrics) == 1 and metrics == operands
+    except ValueError:
+        return False
 
 
 def _alert_reference_metrics(context: IncidentContext) -> set[str]:
@@ -343,6 +385,8 @@ def admit_prometheus_query(expression: str, context: IncidentContext) -> Prometh
             if key in qualifiers and value != qualifiers[key]:
                 raise PrometheusAdmissionError("prometheus_selector_conflicts_with_source_labels")
         _require_selector_scope(selector, context)
+    if any(_is_gauge(catalog.get(metric)) for metric in _counter_function_metrics(tokens)):
+        raise PrometheusAdmissionError(COUNTER_FUNCTION_ON_GAUGE)
     return PrometheusAdmission(
         tuple(selectors),
         qualifiers,

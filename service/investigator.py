@@ -69,7 +69,11 @@ from service.evidence_summary import (
 from service.incident_prompt_context import prompt_data_bytes, render_prompt_context
 from service.metric_semantics import metric_semantic_terms
 from service.persistence import InvestigationPersistence
-from service.prometheus_admission import normalized_promql
+from service.prometheus_admission import (
+    COUNTER_FUNCTION_ON_GAUGE,
+    counter_function_uses_gauge,
+    normalized_promql,
+)
 from service.prompt_context import (
     CATALOG_BYTES,
     CHECKPOINT_BYTES,
@@ -98,7 +102,7 @@ from tools import InvestigatorTools, ToolRegistry
 
 logger = logging.getLogger(__name__)
 
-PROMPT_VERSION = "pamawas-investigator-v29"
+PROMPT_VERSION = "pamawas-investigator-v30"
 _SUPPORTED_CONTEXT_BUILDERS = frozenset({
     "pamawas-investigator-v26", "pamawas-investigator-v27", PROMPT_VERSION,
 })
@@ -2708,7 +2712,8 @@ class PamawasInvestigator:
             "an explicit evidence-backed denominator. Transform counters with rate/increase "
             "and label the derived unit honestly (for example bytes per second, requests per "
             "second, or operations per second); never relabel an arbitrary counter rate "
-            "as percent.\n"
+            "as percent. Read gauges directly or use gauge-appropriate functions. "
+            "Rate, irate, increase, and resets require counter inputs.\n"
             "- Loki queries require an exact target match validated against the live label "
             "values within the incident window. Use the returned selector for retries.\n"
             "- If a data query fails, correct it using only discovered schema and make a bounded, "
@@ -2919,11 +2924,12 @@ class PamawasInvestigator:
                 continue
             _, tool_name, raw_arguments, raw_result, duration_ms = row[:5]
             arguments = self._checkpoint_object(raw_arguments, {})
-            result = self._checkpoint_result(str(tool_name), raw_result)
+            arguments = arguments if isinstance(arguments, dict) else {}
+            result = self._checkpoint_result(str(tool_name), arguments, raw_result)
             restored_tools.append(
                 ToolResult(
                     tool_name=str(tool_name),
-                    arguments=arguments if isinstance(arguments, dict) else {},
+                    arguments=arguments,
                     result=result,
                     duration_ms=float(duration_ms or 0),
                 )
@@ -2962,7 +2968,7 @@ class PamawasInvestigator:
             )
         return status or None
 
-    def _checkpoint_result(self, tool_name: str, raw_result: Any) -> dict:
+    def _checkpoint_result(self, tool_name: str, arguments: dict, raw_result: Any) -> dict:
         result = self._checkpoint_object(raw_result, {})
         if not isinstance(result, dict):
             return {"summary": result}
@@ -2974,6 +2980,14 @@ class PamawasInvestigator:
             return {
                 "status": "unavailable", "reason": "legacy_telemetry_checkpoint", "_private": True,
             }
+        if (
+            tool_name == "query_prometheus"
+            and result.get("status") == "success"
+            and counter_function_uses_gauge(
+                str(arguments.get("promql") or ""), result.get("metric_metadata")
+            )
+        ):
+            return {"status": "unavailable", "reason": COUNTER_FUNCTION_ON_GAUGE, "_private": True}
         if tool_name == "get_loki_labels" and "target_coverage" not in result:
             return {"status": "unavailable", "reason": "legacy_loki_discovery", "_private": True}
         return result
@@ -3350,7 +3364,13 @@ class PamawasInvestigator:
         return result_str
 
     @staticmethod
-    def _call_signature(function_name: str, function_args: dict) -> str:
+    def _call_signature(
+        function_name: str,
+        function_args: dict,
+        *,
+        context: IncidentContext | None = None,
+        now: datetime | None = None,
+    ) -> str:
         """A stable identity for one tool call.
 
         Arguments are sorted and serialized so that two spellings of the same
@@ -3359,7 +3379,7 @@ class PamawasInvestigator:
         """
         if function_name == "query_prometheus" and isinstance(function_args, dict):
             expression = function_args.get("promql")
-            if key := prometheus_query_key(function_args):
+            if key := prometheus_query_key(function_args, context, now=now):
                 expression, start, end = key
                 function_args = {"promql": expression, "start": start, "end": end}
             elif isinstance(expression, str):
@@ -3370,6 +3390,21 @@ class PamawasInvestigator:
             rendered = str(function_args)
         return f"{function_name}:{rendered}"
 
+    def _tool_cache_lookup(
+        self,
+        function_name: str,
+        arguments: dict,
+        context: IncidentContext | None,
+        verification: bool,
+    ) -> str | None:
+        if function_name == "query_prometheus" and isinstance(arguments, dict):
+            if verification and self._check_verification_time_range(arguments.get("end")):
+                return None
+            return self._call_signature(
+                function_name, arguments, context=context, now=datetime.now(UTC),
+            )
+        return self._call_signature(function_name, arguments)
+
     def _serve_repeated_call(
         self,
         tool_call,
@@ -3377,6 +3412,8 @@ class PamawasInvestigator:
         function_args: dict,
         state: InvestigationState,
         messages: list[dict],
+        *,
+        signature: str | None = None,
     ) -> bool:
         """Answer a repeated tool call from the first result.
 
@@ -3392,7 +3429,7 @@ class PamawasInvestigator:
         if function_name == "submit_findings":
             return False
 
-        signature = self._call_signature(function_name, function_args)
+        signature = signature or self._call_signature(function_name, function_args)
         previous = state.seen_calls.get(signature)
         if previous is None:
             return False
@@ -4739,12 +4776,10 @@ class PamawasInvestigator:
         request_key_hash: str,
         state: InvestigationState,
         function_name: str,
-        function_args: dict,
+        signature: str,
         verification: bool,
     ) -> list[Finding] | None:
-        repeats = state.seen_call_counts.get(
-            self._call_signature(function_name, function_args), 0
-        )
+        repeats = state.seen_call_counts.get(signature, 0)
         if not verification or repeats < 2:
             return None
         logger.warning(
@@ -4789,8 +4824,11 @@ class PamawasInvestigator:
             return _TurnCallOutcome(halt_turn=True)
 
         logger.info("Calling tool: %s with args: %s", function_name, function_args)
-        if self._serve_repeated_call(
-            tool_call, function_name, function_args, state, messages
+        lookup_signature = self._tool_cache_lookup(
+            function_name, function_args, state.context, verification,
+        )
+        if lookup_signature is not None and self._serve_repeated_call(
+            tool_call, function_name, function_args, state, messages, signature=lookup_signature,
         ):
             required_data_tool = _DISCOVERY_TO_DATA_TOOL.get(function_name)
             if required_data_tool in _pending_data_tools(state, verification):
@@ -4800,13 +4838,12 @@ class PamawasInvestigator:
                 request_key_hash,
                 state,
                 function_name,
-                function_args,
+                lookup_signature,
                 verification,
             )
             return _TurnCallOutcome(terminal_findings=findings)
 
         tool_start = time.time()
-        requested_signature = self._call_signature(function_name, function_args)
         result, findings, is_final = await self._execute_tool(
             function_name,
             function_args,
@@ -4825,9 +4862,10 @@ class PamawasInvestigator:
             return _TurnCallOutcome(terminal_findings=state.findings)
 
         signature = self._call_signature(function_name, function_args)
-        state.seen_calls[requested_signature] = state.seen_calls[signature] = (
-            self._truncate_result(result)
-        )
+        rendered = self._truncate_result(result)
+        state.seen_calls[signature] = rendered
+        if function_name != "query_prometheus" and lookup_signature is not None:
+            state.seen_calls[lookup_signature] = rendered
         self._handle_tool_result(
             tool_call,
             function_name,

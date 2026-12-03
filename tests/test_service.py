@@ -27,7 +27,9 @@ from service.investigator import (
     _metrics_from_tool_calls,
     _prometheus_metric_candidates,
     _select_condition_reference,
+    _TurnPlan,
 )
+from service.query_recovery import QueryRecovery
 
 _QUERY_START = "2026-11-23T11:30:00Z"
 _QUERY_END = "2026-11-23T11:45:00Z"
@@ -2538,6 +2540,51 @@ def test_argument_order_does_not_defeat_repeat_detection(investigator):
     a = investigator._call_signature("query_loki", {"logql": '{job="x"}', "limit": 20})
     b = investigator._call_signature("query_loki", {"limit": 20, "logql": '{job="x"}'})
     assert a == b
+
+
+@pytest.mark.asyncio
+async def test_prometheus_tool_reuses_prefetch_after_clipping_incident_window(investigator):
+    context = IncidentContext(
+        "inc_replay", "Ceph OSD High Latency", started_at="2026-12-02T16:20:20Z",
+        resolved_at="2026-12-02T20:35:20Z", affected_services=["osd.2"],
+    )
+    state = InvestigationState(context.incident_id, [], [], context=context)
+    state.recovered_data_tools.add("query_prometheus")
+    adapter = investigator.tools._prometheus_adapter
+    adapter.query_range = AsyncMock(return_value={
+        "status": "success", "data": {"result": [{
+            "metric": {"ceph_daemon": "osd.2"}, "values": [[1796228400, "1"]],
+        }]},
+    })
+    expression = 'ceph_osd_in{ceph_daemon="osd.2",cluster="ceph_cluster"}'
+    recovery = QueryRecovery(investigator.tools, context, investigator.config.loki_max_log_lines)
+    await recovery._call_prometheus(expression, "2026-12-02T16:15:20Z", "2026-12-02T20:40:20Z")
+    for call in recovery.calls:
+        investigator._record_recovery_call(call, state)
+
+    plan = _TurnPlan(None, (), False, False, [], "auto")
+    messages = []
+    for requested_start in ("16:15:00", "16:00:00"):
+        query = tool_call("query_prometheus", {
+            "promql": expression, "start": f"2026-12-02T{requested_start}Z",
+            "end": "2026-12-02T21:00:00Z",
+        })
+        outcome = await investigator._process_turn_tool_call(
+            query, context.incident_id, "replay", state, messages, plan, None, None, False,
+        )
+        assert not outcome.fresh
+    adapter.query_range.assert_awaited_once()
+    assert state.tool_call_count == 1
+    assert "STOP REPEATING THIS QUERY" in messages[-1]["content"]
+
+    narrower = tool_call("query_prometheus", {
+        "promql": expression, "start": "2026-12-02T16:20:00Z", "end": "2026-12-02T20:40:20Z",
+    })
+    outcome = await investigator._process_turn_tool_call(
+        narrower, context.incident_id, "replay", state, messages, plan, None, None, False,
+    )
+    assert outcome.fresh
+    assert adapter.query_range.await_count == 2
 
 
 def test_submit_findings_is_never_served_from_cache(investigator):

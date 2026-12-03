@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from models import IncidentContext
+from service.prometheus_admission import counter_function_uses_gauge
 from service.telemetry_observations import incident_window
 
 _TIMESTAMP_PREFIX = re.compile(r"^\s*\d{4}-\d{2}-\d{2}T\S+\s+")
@@ -475,7 +476,7 @@ def metric_observations(
             points = [(at, value) for at, value in points if bounds[0] <= at <= bounds[1]]
         if points:
             candidates.append((item, points))
-    if not candidates:
+    if not candidates or counter_function_uses_gauge(expression, metadata):
         return ""
     all_candidates = candidates
     scoped = [

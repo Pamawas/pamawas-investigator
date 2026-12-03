@@ -150,13 +150,13 @@ async def test_recovery_reuses_equivalent_prometheus_query(investigator):
     expression = 'up{instance="node-a"}'
     result = {"status": "success", "data": {"result": []}}
     prior = ToolResult("query_prometheus", {
-        "promql": expression, "start": "2026-12-01T06:24:40Z", "end": "2026-12-01T06:30:40Z",
+        "promql": expression, "start": "2026-11-23T11:30:10Z", "end": "2026-11-23T11:45:10Z",
     }, result, 1)
     adapter = SimpleNamespace(query_range=AsyncMock())
     recovery = QueryRecovery(SimpleNamespace(_prometheus_adapter=adapter), context(), 10, [prior])
     repeated = {
         "promql": 'up { instance = "node-a" }',
-        "start": "2026-12-01T13:24:40+07:00", "end": "2026-12-01T13:30:40+07:00",
+        "start": "2026-11-23T18:30:10+07:00", "end": "2026-11-23T18:45:10+07:00",
     }
     repeated_result = await recovery._call_prometheus(
         repeated["promql"], repeated["start"], repeated["end"],
@@ -165,6 +165,9 @@ async def test_recovery_reuses_equivalent_prometheus_query(investigator):
     assert investigator._call_signature("query_prometheus", repeated) == (
         investigator._call_signature("query_prometheus", prior.arguments)
     )
+    assert await recovery._call_prometheus(
+        repeated["promql"], "2026-11-23T18:29:00+07:00", "2026-11-23T18:47:00+07:00",
+    ) == result
     assert recovery.calls == []
     adapter.query_range.assert_not_awaited()
 

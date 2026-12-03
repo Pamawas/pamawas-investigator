@@ -572,14 +572,14 @@ class QueryRecovery:
         self, expression: str, start: str, end: str, metadata: dict | None = None,
     ) -> dict:
         arguments = {"promql": expression, "start": start, "end": end}
-        key = prometheus_query_key(arguments)
+        key = prometheus_query_key(arguments, self.context, now=datetime.now(UTC))
         if key in self._prometheus_results:
             return dict(self._prometheus_results[key])
         result = await self.call(
             "query_prometheus", arguments, query_prometheus_observations,
             self.tools._prometheus_adapter, arguments, self.context, metadata,
         )
-        if key is not None:
+        if key := prometheus_query_key(arguments):
             self._prometheus_results[key] = result
         if result.get("status") == "success" and "target_coverage" in result:
             self._target_coverage["prometheus"] = result["target_coverage"]
