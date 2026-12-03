@@ -1,16 +1,21 @@
 """Execute telemetry queries through the shared admission and evidence boundary."""
 
+import json
+import math
+import re
 from datetime import UTC, datetime
 
 from models import IncidentContext
 from service.prometheus_admission import (
     PrometheusAdmissionError,
     admit_prometheus_query,
+    normalized_promql,
     source_prometheus_scope,
 )
 from service.telemetry_observations import (
     admitted_observations,
     bound_query_window,
+    parse_time,
 )
 
 
@@ -19,6 +24,20 @@ def _query_bounds(arguments: dict, context: IncidentContext | None) -> tuple[flo
         return bound_query_window(arguments, context, datetime.now(UTC))
     except ValueError as exc:
         return {"status": "error", "reason": "invalid_telemetry_window", "error": str(exc)}
+
+
+def prometheus_query_key(arguments: dict) -> tuple[str, str, str] | None:
+    expression = arguments.get("promql")
+    if not isinstance(expression, str):
+        return None
+    try:
+        start, end = (
+            parse_time(arguments.get(key)).astimezone(UTC).isoformat()
+            for key in ("start", "end")
+        )
+    except ValueError:
+        return None
+    return normalized_promql(expression), start, end
 
 
 async def query_prometheus_observations(
@@ -68,6 +87,58 @@ async def query_loki_observations(
             or stream["stream"].get(label) != value for stream in streams
         ):
             return {"status": "error", "reason": "loki_result_outside_validated_target"}
+        if scope := coverage.get("stream_scope"):
+            if any(any(stream["stream"].get(key) != value for key, value in scope.items())
+                   for stream in streams):
+                return {"status": "error", "reason": "loki_result_outside_validated_target"}
+            streams = [_filter_structured_log_stream(stream, coverage) for stream in streams]
+            result = {**result, "data": {**data, "result": streams}}
     return admitted_observations(
         result, "loki", bounds, lambda labels: labels.get(label) == value, coverage=coverage,
     )
+
+
+def _field_key(key: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", key.lower())
+
+
+def _structured_log_observation(line: str, keys: set[str], target: str) -> str | None:
+    try:
+        records = [json.loads(line)]
+    except (TypeError, ValueError, RecursionError):
+        return None
+    for _ in range(4):
+        nested = []
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            for key, value in sorted(record.items()):
+                if _field_key(key) in keys and value == target:
+                    measurements = [
+                        f"{name}={number}" for name, number in sorted(record.items())
+                        if type(number) in (int, float) and abs(number) <= 1e18
+                        and math.isfinite(number) and len(name) <= 64
+                        and any(term in _field_key(name) for term in ("duration", "latency", "status"))
+                    ]
+                    observation = f"Structured log matched {key}={target}"
+                    return ". ".join([observation, *measurements[:3]])
+                if isinstance(value, dict):
+                    nested.append(value)
+        records = nested
+    return None
+
+
+def _filter_structured_log_stream(stream: dict, coverage: dict) -> dict:
+    # A substring filter keeps the backend query small. Evidence requires an
+    # exact value on a field corresponding to an incident identity label.
+    keys = {
+        _field_key(label) + suffix for label in coverage["target_labels"]
+        for suffix in ("", "name", "id")
+    }
+    points = [
+        [point[0], observation]
+        for point in stream.get("values", [])
+        if isinstance(point, list) and len(point) >= 2
+        and (observation := _structured_log_observation(point[1], keys, coverage["target_value"]))
+    ]
+    return {**stream, "values": points}

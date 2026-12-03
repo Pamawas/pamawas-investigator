@@ -234,6 +234,30 @@ def source_prometheus_scope(context: IncidentContext) -> dict[str, str]:
     return bindings
 
 
+def scoped_metric_expression(
+    name: str, descriptor: dict, context: IncidentContext, selector: str | None = None,
+) -> str | None:
+    """Bind a catalog metric to an admitted instance before suggesting it."""
+    if not _NAME.fullmatch(name):
+        return None
+    if selector is None:
+        scope = source_prometheus_scope(context)
+        if not scope:
+            return None
+        selector = "{" + ",".join(
+            f"{key}={json.dumps(value)}" for key, value in sorted(scope.items())
+        ) + "}"
+    expression = name + selector
+    if str(descriptor.get("type") or "").lower() == "counter":
+        expression = f"rate({expression}[5m])"
+    if context.telemetry_catalog_revision_id:
+        try:
+            admit_prometheus_query(expression, context)
+        except PrometheusAdmissionError:
+            return None
+    return expression
+
+
 def _require_selector_scope(selector: _Selector, context: IncidentContext) -> None:
     exact = selector.exact
     source = source_prometheus_scope(context)

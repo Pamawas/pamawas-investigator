@@ -1,10 +1,12 @@
+import json
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from models import EvidenceSource, EvidenceType, Finding, IncidentContext
-from service.investigator import _ensure_causal_verdict_for_mode, _ground_findings_in_data_queries
+from models import ConditionReference, EvidenceSource, EvidenceType, Finding, IncidentContext, ToolResult
+from service.investigator import _ensure_causal_verdict_for_mode, _finalize_findings, _ground_findings_in_data_queries
 from service.query_recovery import QueryRecovery, loki_target_coverage
 
 
@@ -63,6 +65,88 @@ async def test_loki_recovery_uses_its_own_keys_and_values():
     grounded = _ground_findings_in_data_queries([], recovery.calls, recovery.context)
     assert "Worker restarted after timeout" in grounded[0].content
     assert "metric_job" not in grounded[0].source_detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "emitter_key, emitter, stream_key, target_key, target, field, wrapped",
+    [
+        ("component", "traefik", "kubernetes_container_name", "service",
+         "metrics-stack@kubernetescrd", "ServiceName", True),
+        ("process", "queue-dispatcher", "process_name", "queue",
+         "jobs-europe", "queue_id", False),
+    ],
+)
+async def test_structured_loki_records_require_exact_identity(
+    emitter_key, emitter, stream_key, target_key, target, field, wrapped,
+):
+    start = "2026-12-01T06:29:40+00:00"
+    stamp = str(int(datetime.fromisoformat(start).timestamp()) * 10**9)
+    labels = {stream_key: emitter, "cluster": "production"}
+    matched = {field: target, "duration_ms": 6590, "request_path": "/private"}
+    if wrapped:
+        matched = {"record": matched}
+    adapter = SimpleNamespace(
+        query_label_values=AsyncMock(side_effect=lambda label, **kwargs: {
+            "status": "success", "data": [emitter] if label == stream_key else [],
+        }),
+        query_range=AsyncMock(return_value={"status": "success", "data": {"result": [{
+            "stream": labels,
+            "values": [
+                [stamp, json.dumps(matched)],
+                [stamp, json.dumps({field: target + "-other", "message": target})],
+            ],
+        }]}}),
+    )
+    context = IncidentContext(
+        "inc_structured", "Request latency", started_at=start, resolved_at=start,
+        affected_services=[target], telemetry_catalog_revision_id="tcr1",
+        telemetry_catalog={"loki": {key: {} for key in labels}},
+        condition_ref=ConditionReference(
+            1, "alert-source", "rule", "alert_rule", "rule-1", "condition-1",
+            labels={emitter_key: emitter, target_key: target, "cluster": "production"},
+        ),
+    )
+    recovery = QueryRecovery(SimpleNamespace(_loki_adapter=adapter), context, 100)
+    await recovery.recover_loki()
+
+    query = recovery.calls[-1]
+    assert query.arguments["logql"] == (
+        f'{{cluster="production",{stream_key}="{emitter}"}} |= "{target}"'
+    )
+    points = query.result["data"]["result"][0]["values"]
+    assert len(points) == 1
+    assert f"{field}={target}" in points[0][1]
+    assert "duration_ms=6590" in points[0][1]
+    assert "/private" not in points[0][1]
+
+    false_claim = Finding(EvidenceType.UNKNOWN, "Loki has no log coverage for this target.",
+                          EvidenceSource.SYSTEM, 0.0)
+    findings = _finalize_findings([false_claim], recovery.calls, context, context.incident_id, False)
+    assert any(finding.type is EvidenceType.FACT and finding.source is EvidenceSource.LOKI
+               for finding in findings)
+    assert false_claim not in findings
+
+
+@pytest.mark.asyncio
+async def test_recovery_reuses_equivalent_prometheus_query(investigator):
+    expression = 'up{instance="node-a"}'
+    result = {"status": "success", "data": {"result": []}}
+    prior = ToolResult("query_prometheus", {
+        "promql": expression, "start": "2026-12-01T06:24:40Z", "end": "2026-12-01T06:30:40Z",
+    }, result, 1)
+    adapter = SimpleNamespace(query_range=AsyncMock())
+    recovery = QueryRecovery(SimpleNamespace(_prometheus_adapter=adapter), context(), 10, [prior])
+    repeated = {
+        "promql": 'up { instance = "node-a" }',
+        "start": "2026-12-01T13:24:40+07:00", "end": "2026-12-01T13:30:40+07:00",
+    }
+    assert await recovery._call_prometheus(repeated["promql"], repeated["start"], repeated["end"]) == result
+    assert investigator._call_signature("query_prometheus", repeated) == (
+        investigator._call_signature("query_prometheus", prior.arguments)
+    )
+    assert recovery.calls == []
+    adapter.query_range.assert_not_awaited()
 
 
 @pytest.mark.asyncio

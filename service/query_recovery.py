@@ -13,9 +13,17 @@ from typing import Any
 from adapters import LokiError, PrometheusError
 from models import IncidentContext, ToolResult
 from service.metric_semantics import metric_semantic_terms
-from service.prometheus_admission import scoped_alert_expression, source_prometheus_scope
+from service.prometheus_admission import (
+    scoped_alert_expression,
+    scoped_metric_expression,
+    source_prometheus_scope,
+)
 from service.telemetry_observations import incident_window
-from service.telemetry_queries import query_loki_observations, query_prometheus_observations
+from service.telemetry_queries import (
+    prometheus_query_key,
+    query_loki_observations,
+    query_prometheus_observations,
+)
 
 logger = logging.getLogger(__name__)
 _METRIC_SELECTOR = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^{}]*\})?$")
@@ -29,6 +37,7 @@ _LOKI_PROBE_LIMIT = 6
 _LOKI_PROBE_TIMEOUT_SECONDS = 8
 _LOKI_PROBE_WINDOW = timedelta(hours=6)
 _LOKI_LABEL = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]{0,127}")
+_EMITTER_LABELS = frozenset({"app", "application", "component", "container", "job", "process"})
 _CANDIDATE_AUDIT_LIMIT = 12
 _EXACT_LABEL_MATCHER = re.compile(
     r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"((?:\\.|[^"\\])*)"'
@@ -183,13 +192,6 @@ def _related_metric_candidates(
     return _related_metric_plan(catalog, context, excluded_names)[0]
 
 
-def _metric_expression(descriptor: dict[str, Any], selector: str) -> str:
-    expression = str(descriptor["name"]) + selector
-    if str(descriptor.get("type") or "").lower() == "counter":
-        return f"rate({expression}[5m])"
-    return expression
-
-
 def _has_series(result: dict[str, Any]) -> bool:
     return (
         result.get("status") == "success"
@@ -332,6 +334,52 @@ def _loki_target_pairs(
     return list(islice(pairs, _LOKI_PROBE_LIMIT))
 
 
+async def _structured_loki_coverage(
+    adapter, context: IncidentContext, labels: list[str], start: str, end: str, budget: int,
+) -> dict:
+    """Scope a log-field search to an emitter in the alert's source labels."""
+    reference = context.condition_ref
+    if reference is None or budget <= 0:
+        return {"validated": False, "probes": 0}
+    source = reference.labels
+    target_labels = {
+        key: value for key, value in source.items()
+        if value in context.affected_services and 0 < len(value) <= 512
+    }
+    if len(set(target_labels.values())) != 1:
+        return {"validated": False, "probes": 0}
+    target = next(iter(target_labels.values()))
+    emitter_values = sorted({
+        source[key] for key in _EMITTER_LABELS & source.keys()
+        if source[key] and source[key] != target
+    })
+    scope_labels = sorted(
+        label for label in labels if _LOKI_LABEL.fullmatch(label)
+        and _tokens(label) & _EMITTER_LABELS
+    )
+    partitions = {
+        key: source[key] for key in ("cluster", "namespace")
+        if key in labels and source.get(key)
+    }
+    pairs = ((label, value) for label in scope_labels for value in emitter_values)
+    attempt = 0
+    for attempt, (label, value) in enumerate(islice(pairs, budget), 1):
+        scope = {**partitions, label: value}
+        selector = "{" + ",".join(
+            f"{key}={json.dumps(value, ensure_ascii=False)}" for key, value in sorted(scope.items())
+        ) + "}"
+        response = await adapter.query_label_values(label, start=start, end=end, selector=selector)
+        if _matched_target_value(response, [value]) is None:
+            continue
+        return {
+            "validated": True, "method": "structured_log_target", "label": label, "value": value,
+            "stream_scope": scope, "target_labels": sorted(target_labels), "target_value": target,
+            "selector": selector + " |= " + json.dumps(target, ensure_ascii=False),
+            "start": start, "end": end, "probes": attempt,
+        }
+    return {"validated": False, "probes": attempt}
+
+
 async def _probe_loki_coverage(adapter, context: IncidentContext) -> dict[str, Any]:
     if not context.affected_services or not context.started_at:
         return {"validated": False, "reason": "incident_target_or_window_missing"}
@@ -359,7 +407,13 @@ async def _probe_loki_coverage(adapter, context: IncidentContext) -> dict[str, A
                 "value": identity, "selector": selector, "start": start, "end": end,
                 "probes": attempted,
             }
-    return {"validated": False, "reason": "no_exact_target_label_match", "probes": attempted}
+    coverage = await _structured_loki_coverage(
+        adapter, context, labels, start, end, _LOKI_PROBE_LIMIT - attempted,
+    )
+    coverage["probes"] += attempted
+    if coverage["validated"]:
+        return coverage
+    return {**coverage, "reason": "no_exact_target_label_match"}
 
 
 async def loki_target_coverage(adapter, context: IncidentContext) -> dict[str, Any]:
@@ -376,7 +430,7 @@ async def loki_target_coverage(adapter, context: IncidentContext) -> dict[str, A
 class QueryRecovery:
     """Record discovery and data calls so recovery evidence remains auditable."""
 
-    def __init__(self, tools, context: IncidentContext, max_logs: int):
+    def __init__(self, tools, context: IncidentContext, max_logs: int, prior_calls=()):
         self.tools = tools
         self.context = context
         self.max_logs = max_logs
@@ -386,6 +440,10 @@ class QueryRecovery:
         self._prometheus_selector: str | None = None
         self._target_coverage: dict[str, dict[str, Any]] = {}
         self._metric_catalog: list[dict[str, Any]] | None = None
+        self._prometheus_results = {
+            key: call.result for call in prior_calls
+            if call.tool_name == "query_prometheus" and (key := prometheus_query_key(call.arguments))
+        }
 
     async def call(self, name: str, arguments: dict, method, *args) -> dict[str, Any]:
         started = time.monotonic()
@@ -496,12 +554,11 @@ class QueryRecovery:
     async def _query_metric(
         self,
         descriptor: dict[str, Any],
-        selector: str,
+        expression: str,
         start: str,
         end: str,
         role: str,
     ) -> dict[str, Any]:
-        expression = _metric_expression(descriptor, selector)
         result = await self._call_prometheus(expression, start, end, descriptor)
         result["signal_role"] = role
         result.setdefault("target_coverage", self._target_coverage.get(
@@ -513,10 +570,15 @@ class QueryRecovery:
         self, expression: str, start: str, end: str, metadata: dict | None = None,
     ) -> dict:
         arguments = {"promql": expression, "start": start, "end": end}
+        key = prometheus_query_key(arguments)
+        if key in self._prometheus_results:
+            return dict(self._prometheus_results[key])
         result = await self.call(
             "query_prometheus", arguments, query_prometheus_observations,
             self.tools._prometheus_adapter, arguments, self.context, metadata,
         )
+        if key is not None:
+            self._prometheus_results[key] = result
         if result.get("status") == "success" and "target_coverage" in result:
             self._target_coverage["prometheus"] = result["target_coverage"]
         return result
@@ -530,6 +592,25 @@ class QueryRecovery:
         start, end = investigation_window(self.context)
         result = await self._call_prometheus(expression, start, end)
         result["signal_role"] = "alert_expression"
+
+    async def collect_initial(self, budget: int) -> None:
+        """Collect the alert signal and a few scoped observations before synthesis."""
+        if budget <= 0:
+            return
+        await self.replay_alert_expression()
+        remaining = budget - len(self.calls)
+        if remaining > 0 and self.tools._loki_adapter is not None:
+            before = len(self.calls)
+            await self.recover_loki()
+            remaining -= sum(call.tool_name == "query_loki" for call in self.calls[before:])
+        if remaining <= 0 or self.tools._prometheus_adapter is None:
+            return
+        expression = scoped_alert_expression(self.context) or ""
+        await self.recover_related_prometheus(
+            primary_expression=expression, attempt_limit=min(2, remaining),
+            primary_needed=not any(_has_series(call.result) for call in self.calls
+                                   if call.tool_name == "query_prometheus"),
+        )
 
     async def recover_loki(self) -> None:
         coverage = await loki_target_coverage(self.tools._loki_adapter, self.context)
@@ -555,15 +636,18 @@ class QueryRecovery:
             return
         start, end = investigation_window(self.context)
         excluded_names = set()
-        for descriptor in candidates[:3]:
+        attempts = 0
+        for descriptor in candidates:
             name = str(descriptor.get("name") or "")
-            if not name:
+            expression = scoped_metric_expression(name, descriptor, self.context, selector)
+            if expression is None:
                 continue
+            attempts += 1
             excluded_names.add(name)
             result = await self._query_metric(
-                descriptor, selector, start, end, "recovered_primary"
+                descriptor, expression, start, end, "recovered_primary"
             )
-            if _has_series(result):
+            if _has_series(result) or attempts >= 3:
                 break
         await self.recover_related_prometheus(selector, excluded_names)
 
@@ -572,6 +656,8 @@ class QueryRecovery:
         selector: str | None = None,
         excluded_names: set[str] | None = None,
         primary_expression: str = "",
+        attempt_limit: int = _RELATED_QUERY_ATTEMPT_LIMIT,
+        primary_needed: bool = False,
     ) -> None:
         """Query up to two changing, semantically distinct target signals."""
         if selector is None:
@@ -603,17 +689,27 @@ class QueryRecovery:
             )
         )
         for descriptor, signature in candidates:
-            if attempts >= _RELATED_QUERY_ATTEMPT_LIMIT:
+            if attempts >= attempt_limit:
                 return
             if any(
                 _similarity(signature, selected) > _MAX_SIGNATURE_SIMILARITY
                 for selected in selected_signatures
             ):
                 continue
+            expression = scoped_metric_expression(
+                str(descriptor.get("name") or ""), descriptor, self.context, selector,
+            )
+            if expression is None:
+                continue
             attempts += 1
             result = await self._query_metric(
-                descriptor, selector, start, end, "related_candidate"
+                descriptor, expression, start, end,
+                "recovered_primary" if primary_needed else "related_candidate",
             )
+            if primary_needed and _has_series(result):
+                primary_needed = False
+                selected_signatures.append(signature)
+                continue
             if not _has_time_variation(result):
                 continue
             result["signal_role"] = "related"

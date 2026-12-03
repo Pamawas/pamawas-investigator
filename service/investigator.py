@@ -89,12 +89,16 @@ from service.query_recovery import (
 )
 from service.recommendation_policy import PolicyObservation, select_recommendation_policy
 from service.telemetry_observations import OBSERVATION_VERSION
-from service.telemetry_queries import query_loki_observations, query_prometheus_observations
+from service.telemetry_queries import (
+    prometheus_query_key,
+    query_loki_observations,
+    query_prometheus_observations,
+)
 from tools import InvestigatorTools, ToolRegistry
 
 logger = logging.getLogger(__name__)
 
-PROMPT_VERSION = "pamawas-investigator-v28"
+PROMPT_VERSION = "pamawas-investigator-v29"
 _SUPPORTED_CONTEXT_BUILDERS = frozenset({
     "pamawas-investigator-v26", "pamawas-investigator-v27", PROMPT_VERSION,
 })
@@ -1235,6 +1239,12 @@ def _finding_claims_no_provider_data(finding: Finding) -> bool:
         "no matching log events",
         "no usable data from query_loki",
         "no loki log entries",
+        "no log coverage",
+        "log coverage is unavailable",
+        "loki was not queried",
+        "prometheus was not queried",
+        "prometheus queries were blocked",
+        "loki queries were blocked",
     )
     return any(marker in content for marker in markers)
 
@@ -1374,7 +1384,8 @@ def _ensure_causal_verdict(
 def _policy_target_matches(call: ToolResult, targets: set[str]) -> bool:
     coverage = call.result.get("target_coverage")
     if isinstance(coverage, dict) and coverage.get("validated") is True:
-        return coverage.get("method") == "admitted_promql" or coverage.get("value") in targets
+        target = coverage.get("target_value", coverage.get("value"))
+        return coverage.get("method") == "admitted_promql" or target in targets
     if call.tool_name != "query_prometheus":
         return False
     series = call.result.get("data", {}).get("result", [])
@@ -1567,7 +1578,16 @@ def _provider_coverage_findings(
             continue
         reasons = {str(call.result.get("reason") or "") for call in calls}
         statuses = {call.result.get("status") for call in calls}
-        if not calls:
+        discovery = [call for call in tool_calls if call.tool_name == f"get_{name.lower()}_labels"]
+        if not calls and any(
+            isinstance(target := call.result.get("target_coverage"), dict)
+            and target.get("validated") is False
+            for call in discovery
+        ):
+            message = "target discovery did not validate an exact selector. No data query ran"
+        elif not calls and discovery:
+            message = "label discovery ran. No data query ran"
+        elif not calls:
             message = "was not queried"
         elif reasons == {"loki_selector_missing_validated_target"}:
             message = "query was blocked because no exact target selector was validated"
@@ -1970,6 +1990,10 @@ def _out_of_time(remaining: float | None, attempt: int) -> bool:
     return remaining <= _MIN_CALL_TIMEOUT_SECONDS
 
 
+class LLMUnavailableError(RuntimeError):
+    """No configured model route could be attempted."""
+
+
 class InvestigatorLLM:
     """OpenAI-compatible LLM client with endpoint redundancy for investigator."""
 
@@ -2331,8 +2355,8 @@ class InvestigatorLLM:
         if last_error is not None:
             raise last_error
         if not attempted_endpoint and self.quarantined_endpoints:
-            raise RuntimeError("All configured LLM endpoints are quarantined")
-        raise RuntimeError("LLM call failed after all endpoints exhausted")  # pragma: no cover
+            raise LLMUnavailableError("All configured LLM endpoints are quarantined")
+        raise LLMUnavailableError("LLM call failed after all endpoints exhausted")
 
 
 class PamawasInvestigator:
@@ -3168,7 +3192,11 @@ class PamawasInvestigator:
             return self._tool_error(stale_error)
 
         coverage = await self._loki_coverage(context)
-        if matchers != [(coverage.get("label"), "=", coverage.get("value"))]:
+        if coverage.get("stream_scope"):
+            target_matches = normalized_logql == coverage.get("selector")
+        else:
+            target_matches = matchers == [(coverage.get("label"), "=", coverage.get("value"))]
+        if not target_matches:
             rejected_evidence.labels("loki", "selector_missing_validated_target").inc()
             return {
                 "status": "error", "reason": "loki_selector_missing_validated_target",
@@ -3331,7 +3359,10 @@ class PamawasInvestigator:
         """
         if function_name == "query_prometheus" and isinstance(function_args, dict):
             expression = function_args.get("promql")
-            if isinstance(expression, str):
+            if key := prometheus_query_key(function_args):
+                expression, start, end = key
+                function_args = {"promql": expression, "start": start, "end": end}
+            elif isinstance(expression, str):
                 function_args = {**function_args, "promql": normalized_promql(expression)}
         try:
             rendered = json.dumps(function_args or {}, sort_keys=True, default=str)
@@ -4155,7 +4186,7 @@ class PamawasInvestigator:
         )
         explore_deadline = deadline - reserve
 
-        await self._replay_alert_expression(
+        await self._collect_initial_observations(
             state, context, messages, explore_deadline, verification
         )
 
@@ -4225,15 +4256,18 @@ class PamawasInvestigator:
                 TimeoutError,
             ) as e:
                 logger.error("Error in investigation loop: %s", e)
+                provider_unavailable = isinstance(e, (openai.OpenAIError, LLMUnavailableError))
+                safe_error_code = "llm_provider_unavailable" if provider_unavailable else None
                 state.findings.append(
                     Finding(
                         type=EvidenceType.UNKNOWN,
                         content=(
-                            "Investigation ended because an internal processing error occurred; "
-                            "no raw exception details were included in report evidence."
+                            "Investigation limited. Model provider unavailable."
+                            if provider_unavailable else
+                            "Investigation ended because an internal processing error occurred."
                         ),
                         source=EvidenceSource.SYSTEM,
-                        source_detail=f"internal error class: {type(e).__name__}",
+                        source_detail=safe_error_code or f"internal error class: {type(e).__name__}",
                         confidence=0.0,
                     )
                 )
@@ -4256,6 +4290,7 @@ class PamawasInvestigator:
                     max_tool_calls=state.max_tool_calls,
                     service=state.service,
                     run_kind=state.run_kind,
+                    safe_error_code=safe_error_code,
                 )
                 return state.findings
 
@@ -4461,7 +4496,7 @@ class PamawasInvestigator:
         )
         logger.info("Harness recovery tool %s with args %s", call.tool_name, call.arguments)
 
-    async def _replay_alert_expression(
+    async def _collect_initial_observations(
         self, state: InvestigationState, context: IncidentContext, messages: list[dict],
         explore_deadline: float, verification: bool,
     ) -> None:
@@ -4474,16 +4509,22 @@ class PamawasInvestigator:
         recovery = QueryRecovery(self.tools, context, self.config.loki_max_log_lines)
         try:
             async with asyncio.timeout(remaining):
-                await recovery.replay_alert_expression()
+                await recovery.collect_initial(min(3, state.max_tool_calls - state.tool_call_count))
         except (TimeoutError, ValueError) as exc:
-            logger.info("Alert expression replay for %s ended: %s", state.incident_id, exc)
+            logger.info("Initial observations for %s ended: %s", state.incident_id, exc)
         for call in recovery.calls:
             self._record_recovery_call(call, state)
-            if call.result.get("status") == "success":
-                messages.append({"role": "user", "content": (
-                    "The harness replayed the exact source alert expression. "
-                    + json.dumps(_prometheus_query_finding(call, context).to_dict())
-                )})
+        observations = [
+            finding.to_dict()
+            for finding in _ground_findings_in_data_queries([], recovery.calls, context)
+            if finding.type == EvidenceType.FACT
+            and finding.source in (EvidenceSource.PROMETHEUS, EvidenceSource.LOKI)
+        ]
+        if observations:
+            messages.append({"role": "user", "content": (
+                "These observations came from validated incident queries before model synthesis.\n"
+                + json.dumps(observations)
+            )})
 
     async def _recover_data_query(
         self, name: str, arguments: dict, result: dict,
@@ -4503,7 +4544,9 @@ class PamawasInvestigator:
         if remaining <= 0:
             return
         state.recovered_data_tools.add(name)
-        recovery = QueryRecovery(self.tools, state.context, self.config.loki_max_log_lines)
+        recovery = QueryRecovery(
+            self.tools, state.context, self.config.loki_max_log_lines, prior_calls=state.tool_calls,
+        )
         try:
             async with asyncio.timeout(min(60.0, remaining)):
                 if name == "query_loki":
@@ -5026,6 +5069,7 @@ class PamawasInvestigator:
         max_tool_calls: int,
         service: str | None = None,
         run_kind: str = "investigation",
+        safe_error_code: str | None = None,
     ):
         """Persist investigation run, tool executions, and evidence in a
         transaction (includes enrichment)."""
@@ -5100,6 +5144,7 @@ class PamawasInvestigator:
                 status="completed",
                 completed_at=datetime.now(UTC),
                 **({"recommendation_policy": policy} if policy else {}),
+                **({"safe_error_code": safe_error_code} if safe_error_code else {}),
             )
 
             logger.info(

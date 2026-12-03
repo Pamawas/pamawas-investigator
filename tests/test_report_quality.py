@@ -1,6 +1,11 @@
 import logging
+import time
+from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
+import openai
 import pytest
 
 from adapters.circuit_breaker import CircuitBreaker, CircuitState
@@ -10,6 +15,7 @@ from models import (
     EvidenceType,
     Finding,
     IncidentContext,
+    InvestigationState,
     ToolResult,
 )
 from service.catalog_refresh import CatalogRefreshWorker
@@ -22,6 +28,76 @@ from service.investigator import (
     _metrics_from_tool_calls,
 )
 from service.prometheus_admission import scoped_alert_expression
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "incident_id, title, identity_label, target, measurement, metric_name, at",
+    [
+        ("inc_0b16e879", "PostgreSQL Slow Query", "instance", "postgres-0", "2.17 seconds/query", None,
+         "2026-12-02T05:14:40+00:00"),
+        ("inc_4cbc65e6", "Ceph OSD High Latency", "ceph_daemon", "osd.0", "400.45 ms",
+         "ceph_osd_apply_latency_ms", "2026-12-02T05:15:20+00:00"),
+    ],
+)
+async def test_provider_failure_persists_available_observations(
+    investigator, incident_id, title, identity_label, target, measurement, metric_name, at,
+):
+    labels = {identity_label: target, "alertname": title}
+    event = {"id": "firing", "timestamp": at, "status": "firing", "labels": labels,
+             "raw_payload": {"commonAnnotations": {"value": measurement}}}
+    if metric_name:
+        event["expression"] = metric_name
+    context = IncidentContext(
+        incident_id, title, started_at=at, evaluated_at=datetime.fromisoformat(at),
+        affected_services=[target], events=[event], telemetry_catalog_revision_id="tcr_replay",
+        telemetry_catalog={"prometheus": {metric_name: {"name": metric_name, "unit": "ms"}}
+                           if metric_name else {}},
+        condition_ref=ConditionReference(
+            1, "grafana", "managed_alerting", "alert_rule", "rule", "condition", labels=labels,
+        ),
+    )
+    adapter = SimpleNamespace(query_range=AsyncMock(return_value={
+        "status": "success", "data": {"result": [{
+            "metric": {identity_label: target},
+            "values": [[datetime.fromisoformat(at).timestamp(), "400.45"]],
+        }]},
+    }))
+    investigator.tools._prometheus_adapter = adapter
+    investigator.tools._loki_adapter = None
+    investigator.config.investigation_timeout_seconds = 120
+    investigator.config.truncation_limit = 8192
+    investigator.persistence = MagicMock()
+    investigator.persistence.create_investigation_run.return_value = ("irun_replay", True)
+
+    clients = [MagicMock(), MagicMock()]
+    for client, status in zip(clients, (404, 503), strict=True):
+        response = httpx.Response(
+            status, request=httpx.Request("POST", "https://model.example/v1/chat/completions"),
+        )
+        client.chat.completions.create.side_effect = openai.APIStatusError(
+            "endpoint unavailable", response=response, body={},
+        )
+    investigator.llm.clients = clients
+    investigator.llm.models = ["primary", "fallback"]
+    investigator.llm.MAX_RETRIES = 1
+    state = InvestigationState(incident_id, [], [], max_tool_calls=8)
+    findings = await investigator._run_investigation_loop(
+        incident_id, "replay", state, context, time.monotonic() + 600,
+    )
+
+    assert any(finding.source is EvidenceSource.ALERT and measurement.split()[0] in finding.content
+               for finding in findings)
+    assert any(finding.source is EvidenceSource.PROMETHEUS and finding.type is EvidenceType.FACT
+               for finding in findings) == bool(metric_name)
+    assert any(finding.content == "Investigation limited. Model provider unavailable."
+               for finding in findings)
+    assert investigator.persistence.update_run_status.call_args.kwargs["safe_error_code"] == (
+        "llm_provider_unavailable"
+    )
+    assert investigator.persistence.update_run_status.call_args.kwargs["status"] == "completed"
+    for client in clients:
+        client.chat.completions.create.assert_called_once()
 
 
 def metric_call(expression: str, value: str = "1", metadata: dict | None = None) -> ToolResult:

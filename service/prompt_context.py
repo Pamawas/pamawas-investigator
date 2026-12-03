@@ -11,7 +11,7 @@ from prometheus_client import Counter, Histogram
 from models import IncidentContext
 from service.incident_prompt_context import prompt_data_bytes
 from service.metric_semantics import metric_semantic_terms
-from service.prometheus_admission import source_prometheus_scope
+from service.prometheus_admission import scoped_metric_expression, source_prometheus_scope
 
 INCIDENT_BYTES = 8 * 1024
 CATALOG_BYTES = 4 * 1024
@@ -102,7 +102,8 @@ def catalog_prompt(
         })
     elif coverage:
         payload["loki"] = {"coverage_gap": coverage.get("reason")}
-    if context.telemetry_catalog_revision_id and (scope := source_prometheus_scope(context)):
+    scope = source_prometheus_scope(context) if context.telemetry_catalog_revision_id else {}
+    if scope:
         payload["prometheus_required_matchers"] = scope
         if len(prompt_data_bytes(payload)) > CATALOG_BYTES:
             del payload["prometheus_required_matchers"]
@@ -116,6 +117,12 @@ def catalog_prompt(
             "unit": str(descriptor.get("unit") or "")[:48],
             "help": str(descriptor.get("help") or "")[:160],
         }
+        if scope:
+            expression = scoped_metric_expression(name, descriptor, context)
+            if expression is None:
+                rejected.append((name, "selector_outside_incident_scope"))
+                continue
+            candidate["promql"] = expression
         payload["prometheus"].append(candidate)
         if len(prompt_data_bytes(payload)) > CATALOG_BYTES:
             payload["prometheus"].pop()
