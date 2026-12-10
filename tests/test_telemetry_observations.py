@@ -14,7 +14,6 @@ from models import (
 )
 from service.evidence_summary import metric_observations
 from service.investigator import (
-    PROMPT_VERSION,
     _finalize_findings,
     _logs_from_tool_calls,
     _metrics_from_tool_calls,
@@ -265,14 +264,15 @@ async def test_telemetry_replays_facts_units_and_links_after_checkpoint_round_tr
         ))
 
     cursor.fetchone.return_value = (
-        "irun_replay", "running", "investigation", "tcr_test", PROMPT_VERSION,
-        True, 10, "2",
+        "irun_replay", "running", "investigation", "tcr_test", 10, "2",
+        {"submit_attempts": 1, "repeated_calls": 3, "repeated_queries": 2},
     )
     cursor.fetchall.side_effect = [stored_tools, []]
     state = InvestigationState(
         incident_id=context.incident_id, request_key_hash="replay", findings=[], tool_calls=[],
     )
     assert investigator._hydrate_state_from_checkpoint(state, "investigation") == "running"
+    assert (state.submit_attempts, state.repeated_calls, state.repeated_queries) == (1, 3, 2)
 
     live = _finalize_findings([], calls, context, context.incident_id, False)
     replay = _finalize_findings([], state.tool_calls, context, context.incident_id, False)

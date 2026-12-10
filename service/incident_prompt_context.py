@@ -262,6 +262,7 @@ class PromptIncidentContext:
     incident: dict[str, Any]
     events: tuple[PromptEvent, ...]
     condition: dict[str, Any] | None
+    node_correlations: tuple[dict[str, Any], ...]
     events_omitted: int
     labels_omitted: int
     affected_services_omitted: int
@@ -285,6 +286,8 @@ class PromptIncidentContext:
         }
         if self.condition is not None:
             result["authoritative_condition"] = dict(self.condition)
+        if self.node_correlations:
+            result["node_correlations"] = list(self.node_correlations)
         return result
 
 
@@ -425,6 +428,14 @@ def build_prompt_context(context: IncidentContext) -> PromptIncidentContext:
         incident=incident,
         events=tuple(prompt_events),
         condition=condition,
+        node_correlations=tuple({
+            "incident_id": _bounded_text(link.incident_id, 128),
+            "title": _bounded_text(link.title, MAX_TITLE) or "Related alert",
+            "cluster": _bounded_text(link.cluster, MAX_SCOPE_VALUE),
+            "node": _bounded_text(link.node, MAX_SCOPE_VALUE),
+            "overlap_started_at": _bounded_text(link.overlap_started_at, 64),
+            "overlap_ended_at": _bounded_text(link.overlap_ended_at, 64),
+        } for link in context.node_correlations[:8]),
         events_omitted=events_omitted,
         labels_omitted=labels_omitted,
         affected_services_omitted=affected_services_omitted,
@@ -536,8 +547,19 @@ def _drop_condition_labels(payload: dict[str, Any], budget: int) -> str | None:
     return _render_within_budget(payload, budget)
 
 
+def _drop_node_correlations(payload: dict[str, Any], budget: int) -> str | None:
+    links = payload.get("node_correlations", [])
+    while links:
+        links.pop()
+        if (rendered := _render_within_budget(payload, budget)) is not None:
+            return rendered
+    payload.pop("node_correlations", None)
+    return _render_within_budget(payload, budget)
+
+
 def _reduce_prompt_payload(payload: dict[str, Any], budget: int) -> str | None:
     reducers = (
+        _drop_node_correlations,
         _drop_event_labels,
         _drop_optional_event_fields,
         _drop_middle_events,
@@ -558,7 +580,12 @@ def render_snapshot_incident(document: dict[str, Any], budget: int) -> str | Non
     if (rendered := _render_within_budget(payload, budget)) is not None:
         return rendered
     payload["omissions"]["budget_reduced"] = True
-    for reducer in (_drop_event_annotations, _drop_event_labels, _drop_condition_labels):
+    for reducer in (
+        _drop_node_correlations,
+        _drop_event_annotations,
+        _drop_event_labels,
+        _drop_condition_labels,
+    ):
         if (rendered := reducer(payload, budget)) is not None:
             return rendered
     if (rendered := _drop_event_fields(

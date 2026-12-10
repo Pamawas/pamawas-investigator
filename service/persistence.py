@@ -669,9 +669,9 @@ class InvestigationPersistence:
             with conn.cursor() as cursor:
                 cursor.execute(
                     """
-                    SELECT id, status, run_kind, catalog_revision_id, prompt_version,
-                           prompt_context_audit IS NOT NULL, max_tool_calls,
-                           prompt_context_audit #>> '{latest,turn}'
+                    SELECT id, status, run_kind, catalog_revision_id, max_tool_calls,
+                           prompt_context_audit #>> '{latest,turn}',
+                           prompt_context_audit #> '{latest,quality_activity}'
                     FROM investigation_runs
                     WHERE incident_id = %s AND request_key_hash = %s
                     """,
@@ -710,10 +710,9 @@ class InvestigationPersistence:
                 "status": run[1],
                 "run_kind": run[2],
                 "catalog_revision_id": run[3],
-                "prompt_version": run[4],
-                "has_prompt_audit": run[5],
-                "max_tool_calls": run[6],
-                "last_audited_turn": run[7],
+                "max_tool_calls": run[4],
+                "last_audited_turn": run[5],
+                "quality_activity": run[6],
                 "tool_executions": tools,
                 "evidence": evidence,
             }
@@ -1772,6 +1771,7 @@ class InvestigationPersistence:
         fields = (
             "status", "reason", "data", "observation_version", "observation_window",
             "observations_omitted", "metric_metadata", "target_coverage", "signal_role",
+            "incident_relationship",
             "counter_only",
         )
         summary = {key: result[key] for key in fields if key in result}

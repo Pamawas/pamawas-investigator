@@ -5,7 +5,14 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from adapters import ConditionEvaluation
-from models import EvidenceSource, EvidenceType, Finding, IncidentContext, InvestigationPolicy
+from models import (
+    EvidenceSource,
+    EvidenceType,
+    Finding,
+    IncidentContext,
+    InvestigationPolicy,
+    NodeCorrelation,
+)
 from service.context_snapshot import (
     ContextBudgetError,
     build_context_snapshot,
@@ -51,6 +58,13 @@ def _snapshot(context, budget=8192):
 
 def test_snapshot_captures_typed_scope_and_candidate_choices():
     context = incident()
+    context.prometheus_bindings = {"queue_depth": {"scope": "alpha  queue", "job": "exporter"}}
+    context.prometheus_signal_gaps = {"Queue latency": "no_series_for_subject"}
+    context.prometheus_related_host = "worker-a"
+    context.node_correlations = (NodeCorrelation(
+        "inc_neighbor", "Node pressure", "cluster", "worker-a",
+        "2026-11-28T23:00:00Z", "2026-11-28T23:16:00Z",
+    ),)
     frozen = _snapshot(context)
     document = frozen["context"]
     serialized = json.dumps(document)
@@ -58,10 +72,15 @@ def test_snapshot_captures_typed_scope_and_candidate_choices():
     assert "must never reach the snapshot" not in serialized
     assert document["candidate_decisions"]["selected_candidates"][0]["provider"] == "loki"
     assert document["candidate_decisions"]["selected_candidates"][1]["reason"] == "alert_expression"
+    assert document["incident"]["node_correlations"][0]["incident_id"] == "inc_neighbor"
 
     restored, condition = restore_context_snapshot(frozen, context, PROMPT_VERSION)
     assert restored.affected_services == ["alpha  queue"]
     assert restored.events[0]["labels"] == {"scope": "alpha  queue"}
+    assert restored.prometheus_bindings == context.prometheus_bindings
+    assert restored.prometheus_signal_gaps == context.prometheus_signal_gaps
+    assert restored.prometheus_related_host == "worker-a"
+    assert restored.node_correlations == context.node_correlations
     assert "80%" in alert_observation(restored, str)[0]
     assert investigation_window(restored) == (
         "2026-11-28T22:55:00+00:00", "2026-11-29T00:05:00+00:00",
@@ -109,7 +128,7 @@ async def test_retries_reuse_the_pinned_prompt_and_policy_versions(investigator)
     persistence = investigator.persistence = MagicMock()
     checkpoint = {
         "run_id": "irun_1", "status": "running", "run_kind": "investigation",
-        "prompt_version": PROMPT_VERSION, "last_audited_turn": None, "max_tool_calls": 5,
+        "last_audited_turn": None, "max_tool_calls": 5,
     }
     persistence.load_run_checkpoint.return_value = checkpoint
     persistence.load_prompt_snapshot.return_value = None
@@ -138,7 +157,6 @@ async def test_retries_reuse_the_pinned_prompt_and_policy_versions(investigator)
     stored = persistence.pin_prompt_snapshot.call_args.args[1]
     persistence.load_prompt_snapshot.return_value = json.loads(json.dumps(stored))
     checkpoint["last_audited_turn"] = "3"
-    checkpoint["has_prompt_audit"] = True
     context.title = "Changed title"
     context.affected_services.clear()
     context.events.clear()
@@ -149,6 +167,8 @@ async def test_retries_reuse_the_pinned_prompt_and_policy_versions(investigator)
     assert attempts[0][1] == 0 and attempts[1][1] == 3
     assert attempts[1][2].investigation_policies == (policy,)
     assert attempts[1][3]["context_snapshot_hash"] == stored["context_hash"]
+    assert attempts[1][3]["prompt_builder_version"] == PROMPT_VERSION
+    assert "prometheus_required_matchers" in attempts[1][0][2]["content"]
     investigator._get_incident_context.assert_called_once_with("inc_1")
     investigator._evaluate_condition.assert_awaited_once()
     investigator._loki_coverage.assert_awaited_once()
@@ -158,48 +178,12 @@ async def test_retries_reuse_the_pinned_prompt_and_policy_versions(investigator)
     ]
 
 
-@pytest.mark.asyncio
-async def test_v26_retry_restores_the_pinned_prompt_and_drops_legacy_samples(investigator):
+def test_snapshot_requires_the_current_prompt_builder():
     context = incident()
     condition = Finding(EvidenceType.UNKNOWN, "Source gap", EvidenceSource.SYSTEM, 0.0)
     snapshot = build_context_snapshot(
-        context, condition, prompt_version="pamawas-investigator-v26",
+        context, condition, prompt_version="different-prompt-builder",
         incident_budget=8192, checkpoint_budget=4096,
     )
-    persistence = investigator.persistence = MagicMock()
-    persistence.load_run_checkpoint.return_value = {
-        "run_id": "irun_v26", "status": "running", "run_kind": "investigation",
-        "prompt_version": "pamawas-investigator-v26", "has_prompt_audit": True,
-        "last_audited_turn": "2",
-        "tool_executions": [
-            (0, "query_prometheus", {"promql": "queue_depth"}, {
-                "status": "success", "data": {"result": [
-                    {"metric": {"scope": "alpha  queue"}, "values": ["<max-depth>"]},
-                ]},
-            }, 1),
-        ],
-    }
-    persistence.load_prompt_snapshot.return_value = json.loads(json.dumps(snapshot))
-    persistence.load_pinned_telemetry_catalog.return_value = {
-        "revision_id": context.telemetry_catalog_revision_id,
-        "content_hash": context.telemetry_catalog_content_hash,
-        "catalog": context.telemetry_catalog,
-    }
-    persistence.load_investigation_policies.return_value = ()
-    investigator._get_incident_context = MagicMock()
-
-    async def capture(*, state, context, **_):
-        messages = investigator._initial_prompt_messages(state, context, False)
-        assert "Queue saturation" in messages[1]["content"]
-        assert "prometheus_required_matchers" not in messages[2]["content"]
-        assert state.turn_count == 2
-        assert state.prompt_context_audit["context_snapshot_hash"] == snapshot["context_hash"]
-        assert state.prompt_context_audit["prompt_builder_version"] == "pamawas-investigator-v26"
-        assert state.tool_calls[0].result["reason"] == "legacy_telemetry_checkpoint"
-        assert state.seen_calls == {}
-        return state.findings
-
-    investigator._run_investigation_loop = capture
-    await investigator.investigate_async(context.incident_id, "retry", "irun_v26")
-    investigator._get_incident_context.assert_not_called()
-    persistence.pin_prompt_snapshot.assert_not_called()
+    with pytest.raises(RuntimeError, match="context snapshot versions"):
+        restore_context_snapshot(snapshot, context, PROMPT_VERSION)

@@ -9,6 +9,7 @@ from .models import (
     InvestigationState,
     LogEntry,
     Metric,
+    NodeCorrelation,
     ToolResult,
 )
 
@@ -23,5 +24,6 @@ __all__ = [
     "InvestigationState",
     "LogEntry",
     "Metric",
+    "NodeCorrelation",
     "ToolResult",
 ]

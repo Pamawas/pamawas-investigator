@@ -3,11 +3,13 @@
 import json
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import pairwise
 
 from models import IncidentContext
 from service.metric_semantics import metric_semantic_terms
+from service.playbooks import bound_signals, signal_descriptor
+from service.provider_schema import exact_selector
 
 _NAME_PATTERN = r"[A-Za-z_:][A-Za-z0-9_:]*"
 _NAME = re.compile(_NAME_PATTERN)
@@ -58,6 +60,7 @@ class PrometheusAdmissionError(ValueError):
 class _Selector:
     metric: str
     exact: dict[str, str]
+    discovered: bool = False
 
 
 def _tokens(expression: str) -> list[str]:
@@ -276,6 +279,13 @@ def source_prometheus_scope(context: IncidentContext) -> dict[str, str]:
     return bindings
 
 
+def prometheus_metric_descriptor(context: IncidentContext, metric: str) -> dict:
+    for signal, name in bound_signals(context):
+        if name == metric:
+            return signal_descriptor(context, signal, name)
+    return context.telemetry_catalog.get("prometheus", {}).get(metric, {})
+
+
 def scoped_metric_expression(
     name: str, descriptor: dict, context: IncidentContext, selector: str | None = None,
 ) -> str | None:
@@ -283,12 +293,10 @@ def scoped_metric_expression(
     if not _NAME.fullmatch(name):
         return None
     if selector is None:
-        scope = source_prometheus_scope(context)
+        scope = context.prometheus_bindings.get(name) or source_prometheus_scope(context)
         if not scope:
             return None
-        selector = "{" + ",".join(
-            f"{key}={json.dumps(value)}" for key, value in sorted(scope.items())
-        ) + "}"
+        selector = exact_selector(scope)
     expression = name + selector
     if str(descriptor.get("type") or "").lower() == "counter":
         expression = f"rate({expression}[5m])"
@@ -298,6 +306,13 @@ def scoped_metric_expression(
         except PrometheusAdmissionError:
             return None
     return expression
+
+
+def playbook_queries(context: IncidentContext) -> Iterator[dict]:
+    for signal, metric in bound_signals(context):
+        descriptor = signal_descriptor(context, signal, metric)
+        if expression := scoped_metric_expression(metric, descriptor, context):
+            yield {**descriptor, "promql": expression}
 
 
 def _require_selector_scope(selector: _Selector, context: IncidentContext) -> None:
@@ -338,10 +353,12 @@ class PrometheusAdmission:
         return tuple(dict.fromkeys(selector.metric for selector in self.selectors))
 
     def matches_series(self, labels: dict) -> bool:
-        if any(key in labels and labels[key] != value for key, value in self.qualifiers.items()):
-            return False
+        matches_source = all(
+            labels.get(key, value) == value for key, value in self.qualifiers.items()
+        )
         return any(
-            labels.get("__name__", selector.metric) == selector.metric
+            (selector.discovered or matches_source)
+            and labels.get("__name__", selector.metric) == selector.metric
             and all(labels.get(key, "") == value or (self.allow_aggregate and key not in labels)
                     for key, value in selector.exact.items() if key != "__name__")
             for selector in self.selectors
@@ -350,9 +367,38 @@ class PrometheusAdmission:
     def coverage(self) -> dict:
         return {
             "validated": True, "method": "admitted_promql",
-            "selectors": [{"metric": item.metric, "matchers": item.exact}
-                          for item in self.selectors],
+            "selectors": [
+                {"metric": item.metric, "matchers": item.exact, "discovered": item.discovered}
+                for item in self.selectors
+            ],
         }
+
+
+def _admit_selector(
+    selector: _Selector,
+    context: IncidentContext,
+    catalog: dict,
+    references: set[str],
+    qualifiers: dict[str, str],
+) -> _Selector:
+    """Validate one selector's metric, qualifiers and subject scope."""
+    metric = selector.metric
+    if binding := context.prometheus_bindings.get(metric):
+        if all(selector.exact.get(key) == value for key, value in binding.items()):
+            return replace(selector, discovered=True)
+        if metric not in references:
+            raise PrometheusAdmissionError("prometheus_selector_missing_discovered_binding")
+    # Prometheus generates up itself, so exporter metadata may omit it.
+    if metric not in references and metric not in catalog and metric != "up":
+        raise PrometheusAdmissionError("prometheus_metric_outside_pinned_catalog")
+    if metric not in references and not _domain_matches(
+        metric, catalog.get(metric, {}), context
+    ):
+        raise PrometheusAdmissionError("prometheus_metric_outside_incident_domain")
+    _require_selector_scope(selector, context)
+    if any(key in qualifiers and value != qualifiers[key] for key, value in selector.exact.items()):
+        raise PrometheusAdmissionError("prometheus_selector_conflicts_with_source_labels")
+    return selector
 
 
 def admit_prometheus_query(expression: str, context: IncidentContext) -> PrometheusAdmission:
@@ -372,23 +418,17 @@ def admit_prometheus_query(expression: str, context: IncidentContext) -> Prometh
         key: value for key, value in (ref.labels.items() if ref else ())
         if key not in _ALERT_METADATA and not key.startswith("__")
     }
-    for selector in selectors:
-        metric = selector.metric
-        # Prometheus generates up itself, so exporter metadata may omit it.
-        if metric not in references and metric not in catalog and metric != "up":
-            raise PrometheusAdmissionError("prometheus_metric_outside_pinned_catalog")
-        if metric not in references and not _domain_matches(
-            metric, catalog.get(metric, {}), context
-        ):
-            raise PrometheusAdmissionError("prometheus_metric_outside_incident_domain")
-        for key, value in selector.exact.items():
-            if key in qualifiers and value != qualifiers[key]:
-                raise PrometheusAdmissionError("prometheus_selector_conflicts_with_source_labels")
-        _require_selector_scope(selector, context)
-    if any(_is_gauge(catalog.get(metric)) for metric in _counter_function_metrics(tokens)):
+    admitted = tuple(
+        _admit_selector(selector, context, catalog, references, qualifiers)
+        for selector in selectors
+    )
+    if any(
+        _is_gauge(prometheus_metric_descriptor(context, metric))
+        for metric in _counter_function_metrics(tokens)
+    ):
         raise PrometheusAdmissionError(COUNTER_FUNCTION_ON_GAUGE)
     return PrometheusAdmission(
-        tuple(selectors),
+        admitted,
         qualifiers,
         any(token in _AGGREGATIONS and following in {"(", "by", "without"}
             for token, following in pairwise(tokens)),

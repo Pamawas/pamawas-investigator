@@ -13,10 +13,17 @@ from typing import Any
 from adapters import LokiError, PrometheusError
 from models import IncidentContext, ToolResult
 from service.metric_semantics import metric_semantic_terms
+from service.playbooks import playbook_for
 from service.prometheus_admission import (
+    playbook_queries,
     scoped_alert_expression,
     scoped_metric_expression,
     source_prometheus_scope,
+)
+from service.provider_schema import (
+    alert_labels_from_context,
+    resolve_roles,
+    selector_for,
 )
 from service.telemetry_observations import incident_window
 from service.telemetry_queries import (
@@ -334,6 +341,49 @@ def _loki_target_pairs(
     return list(islice(pairs, _LOKI_PROBE_LIMIT))
 
 
+def _role_loki_probes(
+    context: IncidentContext, catalog: list[str]
+) -> list[tuple[str, str, str, str, dict[str, str]]]:
+    """Return (label, value, probe selector, log selector) for semantic roles.
+
+    The alert and the provider may spell a role differently. Both sides are
+    resolved through :mod:`service.provider_schema`; the returned selectors use
+    the provider's labels, never the alert's spelling.
+    """
+    available = {label for label in catalog if _LOKI_LABEL.fullmatch(label)}
+    alert_labels = alert_labels_from_context(
+        context.condition_ref.labels if context.condition_ref else {},
+        (event.get("labels") or {} for event in context.events or []),
+    )
+    roles = resolve_roles(alert_labels, available)
+
+    pod_is_subject = "pod" in resolve_roles(alert_labels, alert_labels)
+    probes: list[tuple[str, str, str, str, dict[str, str]]] = []
+    for role, context_roles in (
+        ("pod", ("namespace", "cluster")),
+        ("container", ("namespace", "cluster")),
+        ("ceph_daemon", ("cluster",)),
+        ("node", ("cluster",)),
+    ):
+        binding = roles.get(role)
+        if binding is None or (role == "container" and pod_is_subject):
+            continue
+        chosen_roles = (role, *context_roles)
+        probe_selector = selector_for(roles, context_roles)
+        log_selector = selector_for(roles, chosen_roles)
+        scope = {
+            roles[key].provider_label: roles[key].value for key in chosen_roles if key in roles
+        }
+        probes.append((
+            binding.provider_label,
+            binding.value,
+            probe_selector,
+            log_selector,
+            scope,
+        ))
+    return probes
+
+
 async def _structured_loki_coverage(
     adapter, context: IncidentContext, labels: list[str], start: str, end: str, budget: int,
 ) -> dict:
@@ -357,9 +407,14 @@ async def _structured_loki_coverage(
         label for label in labels if _LOKI_LABEL.fullmatch(label)
         and _tokens(label) & _EMITTER_LABELS
     )
+    alert_labels = alert_labels_from_context(
+        source, (event.get("labels") or {} for event in context.events or []),
+    )
+    roles = resolve_roles(alert_labels, labels)
     partitions = {
-        key: source[key] for key in ("cluster", "namespace")
-        if key in labels and source.get(key)
+        roles[role].provider_label: roles[role].value
+        for role in ("cluster", "namespace")
+        if role in roles
     }
     pairs = ((label, value) for label in scope_labels for value in emitter_values)
     attempt = 0
@@ -368,8 +423,7 @@ async def _structured_loki_coverage(
         selector = "{" + ",".join(
             f"{key}={json.dumps(value, ensure_ascii=False)}" for key, value in sorted(scope.items())
         ) + "}"
-        response = await adapter.query_label_values(label, start=start, end=end, selector=selector)
-        if _matched_target_value(response, [value]) is None:
+        if not await _loki_probe_matches(adapter, label, value, selector, start, end):
             continue
         return {
             "validated": True, "method": "structured_log_target", "label": label, "value": value,
@@ -378,6 +432,57 @@ async def _structured_loki_coverage(
             "start": start, "end": end, "probes": attempt,
         }
     return {"validated": False, "probes": attempt}
+
+
+async def _loki_probe_matches(
+    adapter, label: str, value: str, selector: str, start: str, end: str,
+) -> bool:
+    response = await adapter.query_label_values(label, start=start, end=end, selector=selector)
+    if response.get("status") != "success" or not isinstance(response.get("data"), list):
+        raise LokiError("Loki subject coverage probe failed")
+    return _matched_target_value(response, [value]) == value
+
+
+async def _probe_role_loki(
+    adapter, context: IncidentContext, labels: list[str], start: str, end: str
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], int]:
+    """Probe semantic roles. Returns (validated, probe results, attempts)."""
+    probes = _role_loki_probes(context, labels)
+    results: list[dict[str, Any]] = []
+    for attempt, (label, identity, probe_selector, log_selector, scope) in enumerate(
+        probes[:_LOKI_PROBE_LIMIT], 1
+    ):
+        matched = await _loki_probe_matches(adapter, label, identity, probe_selector, start, end)
+        results.append({
+            "label": label, "value": identity,
+            "selector": probe_selector, "matched": matched,
+        })
+        if matched:
+            return {
+                "validated": True, "method": "role_subject", "label": label,
+                "value": identity, "selector": log_selector,
+                "stream_scope": scope,
+                "start": start, "end": end, "probes": attempt,
+                "role_probes": results,
+            }, results, attempt
+    return None, results, len(results)
+
+
+async def _probe_identity_loki(
+    adapter, context: IncidentContext, labels: list[str], start: str, end: str
+) -> tuple[dict[str, Any] | None, int]:
+    """Fallback identity probe for provider shapes without a known role."""
+    attempted = 0
+    for label, identity in _loki_target_pairs(context, labels):
+        selector = "{" + label + "=" + json.dumps(identity, ensure_ascii=False) + "}"
+        attempted += 1
+        if await _loki_probe_matches(adapter, label, identity, selector, start, end):
+            return {
+                "validated": True, "method": "exact_incident_identity", "label": label,
+                "value": identity, "selector": selector, "start": start, "end": end,
+                "probes": attempted,
+            }, attempted
+    return None, attempted
 
 
 async def _probe_loki_coverage(adapter, context: IncidentContext) -> dict[str, Any]:
@@ -395,25 +500,38 @@ async def _probe_loki_coverage(adapter, context: IncidentContext) -> dict[str, A
             return {"validated": False, "reason": "provider_label_catalog_unavailable"}
         labels = [label for label in response["data"] if isinstance(label, str)]
 
-    pairs = _loki_target_pairs(context, labels)
-    attempted = 0
-    for label, identity in pairs:
-        selector = "{" + label + "=" + json.dumps(identity, ensure_ascii=False) + "}"
-        attempted += 1
-        response = await adapter.query_label_values(label, start=start, end=end, selector=selector)
-        if _matched_target_value(response, [identity]) == identity:
-            return {
-                "validated": True, "method": "exact_incident_identity", "label": label,
-                "value": identity, "selector": selector, "start": start, "end": end,
-                "probes": attempted,
-            }
+    # Semantic-role probes come first: the alert and the provider may spell the
+    # same role differently (`pod` vs `kubernetes_pod_name`). Only a value the
+    # provider actually returns for that role validates coverage.
+    role_result, role_results, attempted = await _probe_role_loki(
+        adapter, context, labels, start, end
+    )
+    if role_result is not None:
+        return role_result
+    if role_results:
+        coverage = await _structured_loki_coverage(
+            adapter, context, labels, start, end, _LOKI_PROBE_LIMIT - attempted,
+        )
+        coverage["probes"] += attempted
+        if coverage["validated"]:
+            coverage["role_probes"] = role_results
+            return coverage
+        return {**coverage, "reason": "no_stream_for_subject", "role_probes": role_results}
+
+    # No semantic role matched the provider schema: fall back to the existing
+    # identity-label discovery for shapes this module does not know.
+    identity_result, attempted = await _probe_identity_loki(
+        adapter, context, labels, start, end
+    )
+    if identity_result is not None:
+        return identity_result
     coverage = await _structured_loki_coverage(
         adapter, context, labels, start, end, _LOKI_PROBE_LIMIT - attempted,
     )
     coverage["probes"] += attempted
     if coverage["validated"]:
         return coverage
-    return {**coverage, "reason": "no_exact_target_label_match"}
+    return {**coverage, "reason": "no_stream_for_subject"}
 
 
 async def loki_target_coverage(adapter, context: IncidentContext) -> dict[str, Any]:
@@ -607,12 +725,28 @@ class QueryRecovery:
             remaining -= sum(call.tool_name == "query_loki" for call in self.calls[before:])
         if remaining <= 0 or self.tools._prometheus_adapter is None:
             return
+        if self.context.telemetry_catalog_revision_id and playbook_for(self.context):
+            await self.collect_playbook(remaining)
+            return
         expression = scoped_alert_expression(self.context) or ""
         await self.recover_related_prometheus(
             primary_expression=expression, attempt_limit=min(2, remaining),
             primary_needed=not any(_has_series(call.result) for call in self.calls
                                    if call.tool_name == "query_prometheus"),
         )
+
+    async def collect_playbook(self, attempt_limit: int) -> None:
+        """Run the discovered queries that have not been tried for this window."""
+        start, end = investigation_window(self.context)
+        for descriptor in playbook_queries(self.context):
+            if attempt_limit <= 0:
+                break
+            expression = descriptor["promql"]
+            arguments = {"promql": expression, "start": start, "end": end}
+            if prometheus_query_key(arguments) in self._prometheus_results:
+                continue
+            await self._query_metric(descriptor, expression, start, end, "playbook")
+            attempt_limit -= 1
 
     async def recover_loki(self) -> None:
         coverage = await loki_target_coverage(self.tools._loki_adapter, self.context)
@@ -633,6 +767,9 @@ class QueryRecovery:
         result["target_coverage"] = coverage
 
     async def recover_prometheus(self, candidates: list[dict]) -> None:
+        if self.context.telemetry_catalog_revision_id and playbook_for(self.context):
+            await self.collect_playbook(3)
+            return
         selector = await self.prometheus_selector()
         if selector is None:
             return
@@ -673,6 +810,9 @@ class QueryRecovery:
         primary_needed: bool = False,
     ) -> None:
         """Query up to two changing, semantically distinct target signals."""
+        if self.context.telemetry_catalog_revision_id and playbook_for(self.context):
+            await self.collect_playbook(attempt_limit)
+            return
         selector = await self._related_prometheus_selector(selector)
         if selector is None:
             return

@@ -9,9 +9,15 @@ from typing import Any
 from prometheus_client import Counter, Histogram
 
 from models import IncidentContext
+from service.alert_family import alert_family
 from service.incident_prompt_context import prompt_data_bytes
 from service.metric_semantics import metric_semantic_terms
-from service.prometheus_admission import scoped_metric_expression, source_prometheus_scope
+from service.playbooks import playbook_for
+from service.prometheus_admission import (
+    playbook_queries,
+    scoped_metric_expression,
+    source_prometheus_scope,
+)
 
 INCIDENT_BYTES = 8 * 1024
 CATALOG_BYTES = 4 * 1024
@@ -83,6 +89,43 @@ def _candidate_rejections(items: list[tuple[str, str]]) -> dict[str, Any]:
     }
 
 
+def _prometheus_candidates(context: IncidentContext, incident: dict, metrics: dict, payload: dict):
+    if context.telemetry_catalog_revision_id and playbook_for(context):
+        payload["playbook"] = alert_family(context)
+        payload["prometheus_signal_gaps"] = context.prometheus_signal_gaps
+        ranked = [
+            (100, item["name"], "playbook_signal", item) for item in playbook_queries(context)
+        ]
+        return ranked, [], {}
+
+    ranked, rejected = _score_metrics(incident, metrics)
+    scope = source_prometheus_scope(context) if context.telemetry_catalog_revision_id else {}
+    if scope:
+        payload["prometheus_required_matchers"] = scope
+        if len(prompt_data_bytes(payload)) > CATALOG_BYTES:
+            del payload["prometheus_required_matchers"]
+    return ranked, rejected, scope
+
+
+def _prometheus_candidate(name: str, descriptor: dict, context: IncidentContext, scope: dict):
+    candidate = {
+        "name": name,
+        "type": str(descriptor.get("type") or "")[:48],
+        "unit": str(descriptor.get("unit") or "")[:48],
+        "help": str(descriptor.get("help") or "")[:160],
+    }
+    if "promql" in descriptor:
+        candidate.update(promql=descriptor["promql"], signal=descriptor["signal"])
+        if descriptor["relationship"]:
+            candidate["relationship"] = descriptor["relationship"]
+    elif scope:
+        expression = scoped_metric_expression(name, descriptor, context)
+        if expression is None:
+            return None
+        candidate["promql"] = expression
+    return candidate
+
+
 def catalog_prompt(
     context: IncidentContext, rendered_incident: str
 ) -> tuple[str, dict[str, Any]]:
@@ -90,7 +133,6 @@ def catalog_prompt(
     incident = json.loads(rendered_incident)
     catalog = context.telemetry_catalog or {}
     metrics = catalog.get("prometheus", {})
-    ranked, rejected = _score_metrics(incident, metrics)
     coverage = context.loki_target_coverage or {}
     payload: dict[str, Any] = {"prometheus": []}
     selected: list[dict[str, Any]] = []
@@ -102,27 +144,15 @@ def catalog_prompt(
         })
     elif coverage:
         payload["loki"] = {"coverage_gap": coverage.get("reason")}
-    scope = source_prometheus_scope(context) if context.telemetry_catalog_revision_id else {}
-    if scope:
-        payload["prometheus_required_matchers"] = scope
-        if len(prompt_data_bytes(payload)) > CATALOG_BYTES:
-            del payload["prometheus_required_matchers"]
-    if not metrics and context.telemetry_catalog_revision_id:
+    ranked, rejected, scope = _prometheus_candidates(context, incident, metrics, payload)
+    if not metrics and not ranked and context.telemetry_catalog_revision_id:
         payload["prometheus_coverage_gap"] = "provider_catalog_unavailable"
 
     for score, name, reason, descriptor in ranked[:_CATALOG_CANDIDATE_LIMIT]:
-        candidate = {
-            "name": name,
-            "type": str(descriptor.get("type") or "")[:48],
-            "unit": str(descriptor.get("unit") or "")[:48],
-            "help": str(descriptor.get("help") or "")[:160],
-        }
-        if scope:
-            expression = scoped_metric_expression(name, descriptor, context)
-            if expression is None:
-                rejected.append((name, "selector_outside_incident_scope"))
-                continue
-            candidate["promql"] = expression
+        candidate = _prometheus_candidate(name, descriptor, context, scope)
+        if candidate is None:
+            rejected.append((name, "selector_outside_incident_scope"))
+            continue
         payload["prometheus"].append(candidate)
         if len(prompt_data_bytes(payload)) > CATALOG_BYTES:
             payload["prometheus"].pop()
@@ -140,7 +170,7 @@ def catalog_prompt(
         "catalog_content_hash": context.telemetry_catalog_content_hash,
         "selected_candidates": selected,
         "prometheus_entries": len(metrics),
-        "prometheus_below_relevance_floor": len(metrics) - len(ranked),
+        "prometheus_below_relevance_floor": max(0, len(metrics) - len(ranked)),
         "prometheus_omitted_for_budget": len(ranked) - len(payload["prometheus"]),
         "prometheus_candidate_rejections": _candidate_rejections(rejected),
         "loki_target_coverage": {
@@ -181,11 +211,14 @@ def _encode(value: Any) -> bytes:
 
 
 def budget_model_input(
-    messages: list[dict], fixed_count: int, tools: list[dict], tool_choice: Any
+    messages: list[dict], fixed_count: int, tools: list[dict] | None, tool_choice: Any,
+    *, response_format: dict | None = None,
 ) -> tuple[list[dict], dict[str, Any]]:
     """Keep a contiguous suffix of complete conversation turns under the request cap."""
     fixed, history = messages[:fixed_count], messages[fixed_count:]
     request = {"messages": fixed, "tools": tools, "tool_choice": tool_choice}
+    if response_format is not None:
+        request["response_format"] = response_format
     base_bytes = len(_encode(request))
     if base_bytes > MODEL_INPUT_BYTES:
         raise RuntimeError("Fixed investigation context exceeds model input budget")

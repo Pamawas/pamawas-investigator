@@ -196,6 +196,18 @@ class InvestigationPolicy:
     runbook_reference: str | None
 
 
+@dataclass(frozen=True)
+class NodeCorrelation:
+    """An observed overlap between distinct incidents on a shared node."""
+
+    incident_id: str
+    title: str
+    cluster: str
+    node: str
+    overlap_started_at: str
+    overlap_ended_at: str | None
+
+
 @dataclass
 class IncidentContext:
     """Incident context loaded from database."""
@@ -214,6 +226,10 @@ class IncidentContext:
     telemetry_catalog_revision_id: str | None = None
     telemetry_catalog_content_hash: str | None = None
     loki_target_coverage: dict[str, Any] | None = None
+    prometheus_bindings: dict[str, dict[str, str]] = field(default_factory=dict)
+    prometheus_signal_gaps: dict[str, str] = field(default_factory=dict)
+    prometheus_related_host: str | None = None
+    node_correlations: tuple[NodeCorrelation, ...] = ()
     investigation_policies: tuple[InvestigationPolicy, ...] = ()
     # Stable source identity used by an adapter to query exact current state.
     condition_ref: ConditionReference | None = None
@@ -285,7 +301,6 @@ class InvestigationState:
     recovered_data_tools: set[str] = field(default_factory=set)
     context: IncidentContext | None = None
     context_snapshot: dict[str, Any] | None = None
-    legacy_prompt_context: bool = False
     prompt_context_audit: dict[str, Any] = field(default_factory=dict)
     prompt_prefix_messages: int = 0
     prompt_messages_omitted: int = 0
@@ -308,6 +323,9 @@ class InvestigationState:
     run_kind: str = "investigation"
     catalog_revision_id: str | None = None
     resumed_from_checkpoint: bool = False
+    submit_attempts: int = 0
+    repeated_calls: int = 0
+    repeated_queries: int = 0
     # Legacy affected-target hint retained for request compatibility. It is not
     # mapped onto any Prometheus or Loki label without schema validation.
     service: str | None = None

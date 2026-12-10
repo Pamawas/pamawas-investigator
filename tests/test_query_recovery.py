@@ -421,14 +421,8 @@ def test_weak_model_run_recovers_queries_and_keeps_actions(investigator):
             "logql": '{metric_job="metrics-job"}',
             "start": "2026-11-23T11:30:10Z", "end": "2026-11-23T11:45:10Z",
         })]),
-        response(tool_calls=[tool_call("submit_findings", {"findings": [
-            {"type": "hypothesis", "source": "loki", "confidence": 0.6,
-             "content": "The workload restart may have contributed to the transient activity.",
-             "source_detail": '{log_scope="alpha-target"}'},
-            {"type": "recommendation", "source": "prometheus", "confidence": 0.8,
-             "content": "Inspect the restarted worker and its resource consumption.",
-             "source_detail": '{log_scope="alpha-target"}'},
-        ]})]),
+        response('{"cause":"The workload restart may have contributed to the transient activity.",'
+                 '"confidence":0.55}'),
     ])
 
     findings = investigator.investigate("inc_recovery")
@@ -469,7 +463,7 @@ async def test_loki_probes_are_bounded_and_cached_even_for_an_old_incident():
     )
 
     coverage = await loki_target_coverage(adapter, incident)
-    assert coverage == {"validated": False, "reason": "no_exact_target_label_match", "probes": 6}
+    assert coverage == {"validated": False, "reason": "no_stream_for_subject", "probes": 6}
     assert await loki_target_coverage(adapter, incident) == coverage
     assert adapter.query_label_values.await_count == 6
     first = adapter.query_label_values.await_args_list[0].kwargs
@@ -546,7 +540,7 @@ async def test_broad_cluster_match_cannot_authorize_recovery_query():
     adapter.query_range.assert_not_awaited()
     assert recovery.calls[0].result["target_coverage"] == {
         "validated": False,
-        "reason": "no_exact_target_label_match",
+        "reason": "no_stream_for_subject",
         "probes": 0,
     }
 
@@ -658,3 +652,86 @@ async def test_related_recovery_rejects_unrelated_production_shaped_metrics():
         "mysqld_exporter_config_last_reload_successful",
     }
     assert audit.result["_private"] is True
+
+
+@pytest.mark.asyncio
+async def test_loki_coverage_maps_alert_pod_to_provider_specific_label_names(investigator):
+    """The alert says `pod`; the provider may say `kubernetes_pod_name`."""
+    start = "2026-12-01T06:29:40+00:00"
+    adapter = SimpleNamespace(
+        query_labels=AsyncMock(return_value={
+            "status": "success",
+            "data": ["kubernetes_pod_name", "kubernetes_namespace_name", "cluster"],
+        }),
+        query_label_values=AsyncMock(return_value={
+            "status": "success", "data": ["postgres-0"],
+        }),
+        query_range=AsyncMock(),
+    )
+    context = IncidentContext(
+        "inc_pg", "PostgreSQL Slow Query", started_at=start, resolved_at=start,
+        affected_services=["postgres-0"],
+        condition_ref=ConditionReference(
+            1, "grafana", "managed_alerting", "alert_rule", "slow_query", "fp",
+            labels={
+                "pod": "postgres-0", "namespace": "db", "cluster": "kube_cluster",
+                "instance": "postgres-0", "job": "postgres",
+            },
+        ),
+    )
+
+    coverage = await loki_target_coverage(adapter, context)
+
+    assert coverage["validated"] is True
+    assert coverage["label"] == "kubernetes_pod_name"
+    assert coverage["selector"] == (
+        '{kubernetes_pod_name="postgres-0",'
+        'kubernetes_namespace_name="db",cluster="kube_cluster"}'
+    )
+    assert adapter.query_label_values.await_args.kwargs["selector"] == (
+        '{kubernetes_namespace_name="db",cluster="kube_cluster"}'
+    )
+    timestamp = str(int(datetime.fromisoformat(start).timestamp()) * 1_000_000_000)
+    stream = {"stream": coverage["stream_scope"], "values": [[timestamp, "query timed out"]]}
+    adapter.query_range.return_value = {"status": "success", "data": {"result": [stream]}}
+    investigator.tools._loki_adapter = adapter
+    args = {"logql": coverage["selector"], "start": coverage["start"], "end": coverage["end"]}
+    result, _, _ = await investigator._execute_tool("query_loki", dict(args), context=context)
+    assert result["status"] == "success"
+
+    stream["stream"] = {**stream["stream"], "kubernetes_namespace_name": "unrelated"}
+    result, _, _ = await investigator._execute_tool("query_loki", dict(args), context=context)
+    assert result["reason"] == "loki_result_outside_validated_target"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reply", "reason"), [
+    ({"status": "success", "data": ["some-other-pod"]}, "no_stream_for_subject"),
+    ({"status": "unavailable", "reason_code": "circuit_breaker_open"}, "live_probe_unavailable"),
+])
+async def test_loki_coverage_distinguishes_absence_from_probe_failure(reply, reason):
+    start = "2026-12-01T06:29:40+00:00"
+    adapter = SimpleNamespace(
+        query_labels=AsyncMock(return_value={
+            "status": "success",
+            "data": ["kubernetes_pod_name", "kubernetes_namespace_name", "cluster"],
+        }),
+        query_label_values=AsyncMock(return_value=reply),
+        query_range=AsyncMock(return_value={"status": "success", "data": {"result": []}}),
+    )
+    context = IncidentContext(
+        "inc_oom", "Kubernetes Container OOMKilled", started_at=start, resolved_at=start,
+        affected_services=["ecoguardian"],
+        condition_ref=ConditionReference(
+            1, "grafana", "managed_alerting", "alert_rule", "oom", "fp",
+            labels={
+                "pod": "ecoguardian-544df9bcf9-rnsn4", "namespace": "services",
+                "container": "ecoguardian", "cluster": "kube_cluster",
+            },
+        ),
+    )
+
+    coverage = await loki_target_coverage(adapter, context)
+
+    assert coverage["validated"] is False
+    assert coverage["reason"] == reason

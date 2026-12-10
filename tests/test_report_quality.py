@@ -227,7 +227,7 @@ def test_recovered_telemetry_without_validated_target_coverage_is_not_evidence()
     metric.result["signal_role"] = "recovered_primary"
     metric.result["target_coverage"] = {
         "validated": False,
-        "reason": "no_exact_target_label_match",
+        "reason": "no_stream_for_subject",
     }
     log = log_call(
         '{scope="alpha-target"}',
@@ -236,7 +236,7 @@ def test_recovered_telemetry_without_validated_target_coverage_is_not_evidence()
     log.result["signal_role"] = "recovered_target"
     log.result["target_coverage"] = {
         "validated": False,
-        "reason": "no_exact_target_label_match",
+        "reason": "no_stream_for_subject",
     }
 
     assert _ground_findings_in_data_queries([], [metric, log], context) == []
@@ -462,7 +462,9 @@ def test_image_pull_payload_names_workload_and_distinguishes_unqueried_loki():
     findings = _finalize_findings([], [blocked], context, context.incident_id, False)
 
     assert "ImagePullBackOff for container agent in pod workers/worker-f8c" in findings[0].content
-    assert any("Prometheus queries were blocked" in finding.content for finding in findings)
+    gaps = [finding for finding in findings if finding.source is EvidenceSource.PROMETHEUS]
+    assert len(gaps) == 1
+    assert gaps[0].source_detail.endswith("reason=prometheus_selector_outside_source_instance")
     assert any(finding.content == "Loki was not queried." for finding in findings)
 
 

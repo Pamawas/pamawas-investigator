@@ -9,7 +9,7 @@ from typing import Any
 
 from models import IncidentContext
 from service.prometheus_admission import counter_function_uses_gauge
-from service.telemetry_observations import incident_window
+from service.telemetry_observations import incident_window, parse_time
 
 _TIMESTAMP_PREFIX = re.compile(r"^\s*\d{4}-\d{2}-\d{2}T\S+\s+")
 _LEVEL_PREFIX = re.compile(r"^(?:WARN|ERRO|ERROR|INFO|DEBUG|TRACE|FATAL)\s+", re.IGNORECASE)
@@ -462,6 +462,37 @@ def _series_observation(name, points, unit, direct_up, format_timestamp) -> str:
     )
 
 
+def _playbook_interval(result, context, query_bounds) -> tuple[float, float] | None:
+    if not query_bounds or not context or result.get("signal_role") != "playbook":
+        return None
+    end = parse_time(context.resolved_at).timestamp() if context.resolved_at else query_bounds[1]
+    return parse_time(context.started_at).timestamp(), end
+
+
+def _playbook_timeline(points, unit, bounds: tuple[float, float] | None, format_timestamp) -> str:
+    if bounds is None:
+        return ""
+    onset, end = bounds
+    before = next((point for point in reversed(points) if point[0] < onset), None)
+    during = [point for point in points if onset <= point[0] <= end]
+    details = []
+    if before:
+        at, value = before
+        details.append(
+            f"The last sample before onset was {human_number(value, unit)} "
+            f"at {short_time(at, format_timestamp)}."
+        )
+    if during:
+        at, value = min(during, key=lambda point: point[1])
+        details.append(
+            f"The lowest sample during the incident was {human_number(value, unit)} "
+            f"at {short_time(at, format_timestamp)}."
+        )
+    else:
+        details.append("The retained samples did not cover the reported incident interval.")
+    return " " + " ".join(details)
+
+
 def metric_observations(
     result: dict, format_timestamp, expression: str = "",
     context: IncidentContext | None = None,
@@ -509,12 +540,16 @@ def metric_observations(
         caption = f"{operands[0].capitalize()} as a share of {operands[1].lower()}"
     unit = metric_unit(expression, metadata, catalog)
     direct_up = re.fullmatch(r"up\s*(?:\{[^{}]*\})?", expression.strip()) is not None
+    timeline = _playbook_interval(result, context, bounds)
     observations = []
     for item, points in candidates[:2]:
         labels = item.get("metric", {})
         dimension = ", ".join(f"{key}={labels[key]}" for key in varying[:2] if key in labels)
         name = f"{caption} ({dimension})" if dimension else caption
-        observations.append(_series_observation(name, points, unit, direct_up, format_timestamp))
+        observations.append(
+            _series_observation(name, points, unit, direct_up, format_timestamp)
+            + _playbook_timeline(points, unit, timeline, format_timestamp)
+        )
     return " ".join(observations)
 
 

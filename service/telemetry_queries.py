@@ -12,6 +12,7 @@ from service.prometheus_admission import (
     admit_prometheus_query,
     counter_function_uses_gauge,
     normalized_promql,
+    prometheus_metric_descriptor,
     source_prometheus_scope,
 )
 from service.telemetry_observations import (
@@ -69,6 +70,8 @@ async def query_prometheus_observations(
             "reason": exc.reason,
             "required_matchers": source_prometheus_scope(context) if context else {},
         }
+        if context and context.prometheus_bindings:
+            result["discovered_matchers"] = context.prometheus_bindings
         if exc.reason == COUNTER_FUNCTION_ON_GAUGE:
             result["error"] = "Query the gauge directly or use a function that accepts gauges."
         return result
@@ -80,12 +83,14 @@ async def query_prometheus_observations(
     if admission is not None and metadata is None:
         metrics = admission.metrics
         if len(metrics) == 1:
-            catalog = (context.telemetry_catalog or {}).get("prometheus", {})
-            metadata = catalog.get(metrics[0])
-    return admitted_observations(
+            metadata = prometheus_metric_descriptor(context, metrics[0])
+    observations = admitted_observations(
         result, "prometheus", bounds, admission.matches_series if admission else lambda _: True,
         coverage=admission.coverage() if admission else None, metadata=metadata,
     )
+    if metadata and (relationship := metadata.get("relationship")):
+        observations["incident_relationship"] = relationship
+    return observations
 
 
 async def query_loki_observations(
@@ -97,23 +102,24 @@ async def query_loki_observations(
     result = await adapter.query_range(
         arguments["logql"], arguments["start"], arguments["end"], arguments["limit"]
     )
-    label, value = coverage["label"], coverage["value"]
+    scope = coverage.get("stream_scope") or {coverage["label"]: coverage["value"]}
+
+    def matches(labels: dict) -> bool:
+        return all(labels.get(key) == value for key, value in scope.items())
+
     if result.get("status") == "success":
         data = result.get("data")
         streams = data.get("result") if isinstance(data, dict) else None
         if not isinstance(streams, list) or any(
             not isinstance(stream, dict) or not isinstance(stream.get("stream"), dict)
-            or stream["stream"].get(label) != value for stream in streams
+            or not matches(stream["stream"]) for stream in streams
         ):
             return {"status": "error", "reason": "loki_result_outside_validated_target"}
-        if scope := coverage.get("stream_scope"):
-            if any(any(stream["stream"].get(key) != value for key, value in scope.items())
-                   for stream in streams):
-                return {"status": "error", "reason": "loki_result_outside_validated_target"}
+        if coverage.get("method") == "structured_log_target":
             streams = [_filter_structured_log_stream(stream, coverage) for stream in streams]
             result = {**result, "data": {**data, "result": streams}}
     return admitted_observations(
-        result, "loki", bounds, lambda labels: labels.get(label) == value, coverage=coverage,
+        result, "loki", bounds, matches, coverage=coverage,
     )
 
 

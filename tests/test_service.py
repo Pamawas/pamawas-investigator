@@ -1,5 +1,5 @@
 import json
-from datetime import UTC
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -25,6 +25,7 @@ from service.investigator import (
     _ground_findings_in_data_queries,
     _logs_from_tool_calls,
     _metrics_from_tool_calls,
+    _pending_data_tools,
     _prometheus_metric_candidates,
     _select_condition_reference,
     _TurnPlan,
@@ -325,7 +326,7 @@ def test_get_incident_context_loads_incident_and_events(investigator, cursor):
     investigator.db_conn = MagicMock()
     investigator.db_conn.cursor.return_value = cursor
     cursor.fetchone.return_value = ("inc-1", "Outage", "open", "2026-01-01", None, "high", ["api"])
-    cursor.fetchall.return_value = [
+    events = [
         (
             "evt-1",
             "alerts",
@@ -350,6 +351,10 @@ def test_get_incident_context_loads_incident_and_events(investigator, cursor):
             },
         )
     ]
+    overlap = datetime(2026, 1, 1, 1, tzinfo=UTC)
+    cursor.fetchall.side_effect = [events, [
+        ("inc-node", "Node memory pressure", "kube", "worker-1", overlap, None),
+    ]]
 
     context = investigator._get_incident_context("inc-1")
 
@@ -358,7 +363,21 @@ def test_get_incident_context_loads_incident_and_events(investigator, cursor):
     assert context.events[0]["raw_payload"] == {"x": 1}
     assert context.condition_ref.resource_id == "api-rule"
     assert context.condition_ref_error is None
-    assert cursor.execute.call_count == 2
+    assert cursor.execute.call_count == 3
+    link, = context.node_correlations
+    assert (link.incident_id, link.node, link.overlap_started_at) == (
+        "inc-node", "worker-1", overlap.isoformat(),
+    )
+    assert "incident_node_correlations" in cursor.execute.call_args.args[0]
+    proposed_cause = Finding(
+        EvidenceType.LIKELY_CAUSE,
+        "Node memory pressure caused the outage.",
+        EvidenceSource.LLM,
+        0.9,
+    )
+    findings = _finalize_findings([proposed_cause], [], context, context.incident_id, False)
+    assert any(f.source is EvidenceSource.INCIDENTS and "worker-1" in f.content for f in findings)
+    assert all(f.type is not EvidenceType.LIKELY_CAUSE for f in findings)
 
 
 def test_condition_reference_labels_do_not_create_false_identity_conflict():
@@ -432,6 +451,7 @@ def test_investigate_returns_context_error(investigator):
 
 
 def test_investigate_executes_tool_then_submits_findings(investigator):
+    investigator.config.max_tool_calls = 4
     investigator._get_incident_context = MagicMock(
         return_value=IncidentContext(
             "inc", "API Down", affected_services=["api"], started_at="2026-11-23T11:35:00Z",
@@ -676,6 +696,7 @@ def test_untrusted_annotation_cannot_bypass_query_or_causal_gates(investigator):
         max_tokens=2000,
         session="",
         budget_seconds=None,
+        response_format=None,
     ):
         nonlocal forced_queries
         requests.append(
@@ -684,6 +705,11 @@ def test_untrusted_annotation_cannot_bypass_query_or_causal_gates(investigator):
                 "tool_choice": tool_choice,
             }
         )
+        if tools is None:
+            return response(json.dumps({
+                "cause": "Cosmic radiation corrupted a storage controller bit.",
+                "confidence": 0.99,
+            }))
         forced_name = (
             tool_choice.get("function", {}).get("name")
             if isinstance(tool_choice, dict)
@@ -737,7 +763,8 @@ def test_untrusted_annotation_cannot_bypass_query_or_causal_gates(investigator):
     }
     assert any(
         "submit_findings rejected" in message.get("content", "")
-        for message in requests[-1]["messages"]
+        for request in requests[:-1]
+        for message in request["messages"]
         if message["role"] == "tool"
     )
     forced_names = [
@@ -748,8 +775,8 @@ def test_untrusted_annotation_cannot_bypass_query_or_causal_gates(investigator):
     assert forced_names == [
         "query_prometheus",
         "query_prometheus",
-        "submit_findings",
     ]
+    assert requests[-1]["tool_choice"] == "none"
     assert investigator.tools._prometheus_adapter.query_range.await_count == 2
     assert not any(
         finding.type in (EvidenceType.LIKELY_CAUSE, EvidenceType.HYPOTHESIS)
@@ -878,7 +905,10 @@ def test_investigate_final_text_without_data_becomes_unknown(investigator):
     assert any(finding.type is EvidenceType.RECOMMENDATION for finding in findings)
     assert findings[0].type is EvidenceType.UNKNOWN
     assert findings[0].confidence == 0.0
-    assert any("without calling any tools" in finding.content for finding in findings)
+    attempts = investigator.llm.chat_completion.call_args_list
+    assert len(attempts) == 2
+    assert all(call.kwargs["tools"] is None for call in attempts)
+    assert all(call.kwargs["response_format"]["json_schema"]["strict"] for call in attempts)
 
 
 def test_investigate_returns_unknown_when_llm_raises(investigator):
@@ -894,7 +924,7 @@ def test_investigate_returns_unknown_when_llm_raises(investigator):
 
 
 def test_investigate_handles_large_tool_result_without_invalid_json(investigator):
-    investigator.config.max_tool_calls = 1
+    investigator.config.max_tool_calls = 2
     investigator.config.truncation_limit = 80
     investigator._get_incident_context = MagicMock(
         return_value=IncidentContext("inc", "API Down", affected_services=["api"])
@@ -906,19 +936,20 @@ def test_investigate_handles_large_tool_result_without_invalid_json(investigator
             "values": [[1795433700, "1"], [1795434000, "0"]],
         }]},
     })
-    investigator.llm.chat_completion = MagicMock(
-        return_value=response(
+    investigator.llm.chat_completion = MagicMock(side_effect=[
+        response(
             tool_calls=[tool_call(
                 "query_prometheus",
                 {"promql": 'up{target="api"}', "start": _QUERY_START, "end": _QUERY_END},
             )]
-        )
-    )
+        ),
+        response('{"cause":null,"confidence":0}'),
+    ])
     findings = investigator.investigate("inc")
     assert findings[0].source is EvidenceSource.PROMETHEUS
     assert findings[0].type is EvidenceType.FACT
     assert any(finding.type is EvidenceType.UNKNOWN for finding in findings)
-    assert any("turn budget" in finding.content for finding in findings)
+    assert any(finding.type is EvidenceType.RECOMMENDATION for finding in findings)
 
 
 def test_text_only_turns_are_bounded_by_turn_budget(investigator):
@@ -936,11 +967,11 @@ def test_text_only_turns_are_bounded_by_turn_budget(investigator):
 
     findings = investigator.investigate("inc")
 
-    # Exactly max_tool_calls LLM turns — bounded, not an infinite loop.
-    assert investigator.llm.chat_completion.call_count == 3
+    # Two exploration turns and at most two attempts at the final write-up.
+    assert investigator.llm.chat_completion.call_count == 4
     # Prose cannot bypass the required Prometheus/Loki data-query gate.
     assert findings[0].type is EvidenceType.UNKNOWN
-    assert any("without calling any tools" in finding.content for finding in findings)
+    assert any(finding.type is EvidenceType.RECOMMENDATION for finding in findings)
 
 
 def test_repeated_text_only_turns_force_data_queries_then_stop_unknown(investigator):
@@ -960,10 +991,10 @@ def test_repeated_text_only_turns_force_data_queries_then_stop_unknown(investiga
 
     findings = investigator.investigate("inc")
 
-    # Three patience turns, then three bounded forced-query failures.
+    # Each provider has a separate retry budget, followed by two final attempts.
     assert investigator.llm.chat_completion.call_count == (
         investigator.MAX_CONSECUTIVE_TEXT_TURNS
-        + investigator.MAX_REQUIRED_QUERY_FAILURES
+        + 2 * investigator.MAX_REQUIRED_QUERY_FAILURES + 2
     )
     assert findings[0].type is EvidenceType.UNKNOWN
     assert {"Prometheus was not queried.", "Loki was not queried."} <= {
@@ -1006,7 +1037,6 @@ def test_single_provider_can_finish_when_second_distinct_query_is_exhausted(inve
     assert not state.completed
     assert not state.required_query_enforcement
     assert state.exhausted_data_tools == {"query_prometheus"}
-    assert "Additional distinct query attempts are exhausted" in messages[-1]["content"]
     assert state.findings == []
 
 
@@ -1165,8 +1195,7 @@ def test_deadline_reserve_forces_submission_instead_of_losing_the_run(investigat
     findings" — every result it had gathered was discarded. The deadline was
     only checked at the top of a turn, so the model was never told to stop.
 
-    Now the last part of the budget is reserved for writing up, and the turn
-    that enters the reserve is required to call submit_findings.
+    The last part of the budget is reserved for tool-free finalization.
     """
     from unittest.mock import AsyncMock
 
@@ -1195,14 +1224,18 @@ def test_deadline_reserve_forces_submission_instead_of_losing_the_run(investigat
         return_value={"status": "success", "data": {"result": []}}
     )
 
-    seen_tool_choices = []
+    seen_calls = []
     auto_turn = 0
 
     def fake_completion(
-        messages, tools=None, tool_choice="auto", max_tokens=2000, session="", budget_seconds=None
+        messages, tools=None, tool_choice="auto", max_tokens=2000, session="", budget_seconds=None,
+        response_format=None,
     ):
         nonlocal auto_turn
-        seen_tool_choices.append(tool_choice)
+        seen_calls.append({"tools": tools, "tool_choice": tool_choice})
+        if tools is None:
+            assert response_format["json_schema"]["strict"] is True
+            return response('{"cause": null, "confidence": 0.0}')
         if isinstance(tool_choice, dict):
             assert tool_choice["function"]["name"] == "submit_findings"
             return response(
@@ -1251,16 +1284,16 @@ def test_deadline_reserve_forces_submission_instead_of_losing_the_run(investigat
 
     findings = investigator.investigate("inc")
 
-    forced = [
-        c
-        for c in seen_tool_choices
-        if isinstance(c, dict) and c["function"]["name"] == "submit_findings"
-    ]
-    assert forced, "the loop must force submit_findings once the reserve is reached"
+    tool_free = [call for call in seen_calls if call["tools"] is None]
+    assert tool_free, "the loop must finalize without tools once the reserve is reached"
+    assert any(
+        call["tool_choice"] == "none" for call in tool_free
+    ), "the tool-free final turn must not offer tools"
     assert findings[0].type is EvidenceType.FACT
     assert "peaked at 25" in findings[0].content
     assert "last queried value was 10" in findings[0].content
     assert all("load1" not in finding.content for finding in findings)
+    assert any(finding.type is EvidenceType.RECOMMENDATION for finding in findings)
     assert investigator.tools._prometheus_adapter.query_range.await_count < 50, (
         "the reserve must stop exploration before the turn budget runs out"
     )
@@ -1293,7 +1326,8 @@ def test_forced_turn_that_ignores_tool_choice_does_not_spend_the_reserve(investi
     )
 
     def fake_completion(
-        messages, tools=None, tool_choice="auto", max_tokens=2000, session="", budget_seconds=None
+        messages, tools=None, tool_choice="auto", max_tokens=2000, session="", budget_seconds=None,
+        response_format=None,
     ):
         # Never submits, and ignores the forced tool_choice.
         return response(
@@ -2191,9 +2225,9 @@ def test_single_provider_fact_outranks_provider_gap_root_cause_unknown():
     assert any("No usable data from query_loki" in finding.content for finding in completed)
     actions = [finding for finding in completed if finding.type is EvidenceType.RECOMMENDATION]
     assert len(actions) == 1
-    assert actions[0].source_detail == "default investigation action"
-    assert "10.1.1.4:9283" in actions[0].content
-    assert "Ceph OSD High Latency onset" in actions[0].content
+    assert actions[0].source_detail == "alert family next check"
+    assert "OSD slow operations" in actions[0].content
+    assert "placement group recovery" in actions[0].content
 
 
 def test_model_causal_verdict_is_preserved_as_capped_synthesis():
@@ -2250,11 +2284,12 @@ def test_each_investigation_gets_its_own_conversation(investigator):
     seen: list[list[dict]] = []
 
     def fake_completion(
-        messages, tools=None, tool_choice="auto", max_tokens=2000, session="", budget_seconds=None
+        messages, tools=None, tool_choice="auto", max_tokens=2000, session="", budget_seconds=None,
+        response_format=None,
     ):
         # Snapshot the conversation as the model saw it.
         seen.append([m.get("content", "") for m in messages])
-        return response(content="nothing conclusive", tool_calls=None)
+        return response('{"cause":null,"confidence":0}')
 
     investigator.config.max_tool_calls = 1
     investigator.llm.chat_completion = MagicMock(side_effect=fake_completion)
@@ -2279,10 +2314,11 @@ def test_llm_calls_are_labelled_with_their_session(investigator):
     sessions = []
 
     def fake_completion(
-        messages, tools=None, tool_choice="auto", max_tokens=2000, session="", budget_seconds=None
+        messages, tools=None, tool_choice="auto", max_tokens=2000, session="", budget_seconds=None,
+        response_format=None,
     ):
         sessions.append(session)
-        return response(content="done", tool_calls=None)
+        return response('{"cause":null,"confidence":0}')
 
     investigator.config.max_tool_calls = 1
     investigator.llm.chat_completion = MagicMock(side_effect=fake_completion)
@@ -2939,3 +2975,78 @@ async def test_execute_tool_verification_accepts_live_time_range(investigator):
     assert result["status"] == "success"
     assert findings is None
     assert is_final is False
+
+
+def test_no_loki_stream_for_subject_waives_the_required_loki_query():
+    state = InvestigationState("inc", findings=[], tool_calls=[])
+    state.context = IncidentContext(
+        "inc", "Ceph OSD High Latency",
+        loki_target_coverage={"validated": False, "reason": "no_stream_for_subject"},
+    )
+
+    assert _pending_data_tools(state, False) == ("query_prometheus",)
+    assert "query_loki" in state.exhausted_data_tools
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("usable_reply", [True, False])
+async def test_forced_conclusion_retries_without_tools_and_preserves_evidence(
+    investigator, usable_reply,
+):
+    state = InvestigationState("inc", findings=[], tool_calls=[ToolResult(
+        "query_prometheus",
+        {"promql": 'ceph_osd_slow_ops{ceph_daemon="osd.0"}'},
+        {"status": "success", "data": {"result": [{
+            "metric": {"ceph_daemon": "osd.0"}, "values": [[1, "5"], [2, "7"]],
+        }]}},
+        1,
+    )], repeated_calls=2, repeated_queries=2, submit_attempts=1)
+    state.context = IncidentContext(
+        "inc", "CephOSDHighLatency", affected_services=["osd.0"],
+        loki_target_coverage={"validated": False, "reason": "no_stream_for_subject"},
+    )
+    investigator.persistence = MagicMock()
+    investigator.persistence.create_investigation_run.return_value = ("irun_1", False)
+    investigator._execute_tool = AsyncMock()
+    investigator.llm.chat_completion = MagicMock(side_effect=[
+        response(tool_calls=[tool_call("submit_findings", {"findings": []})]),
+        response('{"cause":"Slow ops backed up the OSD queue.","confidence":0.5}')
+        if usable_reply else response('{"cause":null,"confidence":"0"}'),
+    ])
+
+    with patch("service.investigator.record_investigation_quality") as quality:
+        findings = await investigator._handle_investigation_turn(
+            "inc", "key", state, [], force_submit=True, explore_deadline=0,
+        )
+
+    assert state.completed
+    investigator._execute_tool.assert_not_awaited()
+    calls = investigator.llm.chat_completion.call_args_list
+    assert len(calls) == 2
+    for call in calls:
+        assert call.kwargs["tools"] is None
+        assert call.kwargs["response_format"]["json_schema"]["strict"] is True
+        assert "slow ops peaked at 7" in call.kwargs["messages"][1]["content"]
+    assert any(finding.type is EvidenceType.FACT for finding in findings)
+    assert any(finding.type is EvidenceType.HYPOTHESIS for finding in findings) is usable_reply
+    assert any("Root cause unknown" in finding.content for finding in findings) is not usable_reply
+    assert any(finding.type is EvidenceType.RECOMMENDATION for finding in findings)
+    loki_gaps = [
+        finding.source_detail for finding in findings if finding.source is EvidenceSource.LOKI
+    ]
+    assert loki_gaps == ["recorded query coverage reason=no_stream_for_subject"]
+    quality.assert_called_once_with(
+        "ceph_osd_latency", findings, state.tool_calls,
+        submit_attempts=1, repeated_calls=2, repeated_queries=2,
+    )
+
+
+def test_transient_loki_probe_failure_does_not_waive_the_required_loki_query():
+    state = InvestigationState("inc", findings=[], tool_calls=[])
+    state.context = IncidentContext(
+        "inc", "Ceph OSD High Latency",
+        loki_target_coverage={"validated": False, "reason": "live_probe_unavailable"},
+    )
+
+    assert _pending_data_tools(state, False) == ("query_prometheus", "query_loki")
+    assert "query_loki" not in state.exhausted_data_tools

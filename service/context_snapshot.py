@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
-from models import ConditionReference, Finding, IncidentContext
+from models import ConditionReference, Finding, IncidentContext, NodeCorrelation
 from service.evidence_policy import EVIDENCE_POLICY
 from service.incident_prompt_context import (
     CONTEXT_SCHEMA,
@@ -16,7 +16,7 @@ from service.incident_prompt_context import (
 )
 from service.prompt_context import catalog_prompt
 
-SNAPSHOT_SCHEMA = "pamawas-context-snapshot-v1"
+SNAPSHOT_SCHEMA = "pamawas-context-snapshot-v3"
 SELECTION_POLICY_VERSION = 1
 MAX_SNAPSHOT_BYTES = 256 * 1024
 
@@ -85,6 +85,10 @@ def build_context_snapshot(
         "condition_reference": reference_data,
         "condition_evidence": condition.to_dict(),
         "loki_target_coverage": coverage,
+        "prometheus_bindings": context.prometheus_bindings,
+        "prometheus_signal_gaps": context.prometheus_signal_gaps,
+        "prometheus_related_host": context.prometheus_related_host,
+        "node_correlations": typed.get("node_correlations", []),
         "recommendation_policy_versions": sorted(
             [policy.id, policy.version] for policy in context.investigation_policies
         ),
@@ -100,7 +104,7 @@ def build_context_snapshot(
 def restore_context_snapshot(
     snapshot: dict[str, Any], catalog_context: IncidentContext, prompt_version: str
 ) -> tuple[IncidentContext, Finding]:
-    """Restore the immutable context and require a builder that understands its versions."""
+    """Restore the immutable context using the current builder and schema versions."""
     document = snapshot["context"]
     expected_versions = {
         "snapshot": SNAPSHOT_SCHEMA,
@@ -141,4 +145,10 @@ def restore_context_snapshot(
         condition_state=condition.get("state"),
         condition_state_reason=condition.get("state_reason"),
         loki_target_coverage=dict(document["loki_target_coverage"]),
+        prometheus_bindings={
+            name: dict(scope) for name, scope in document["prometheus_bindings"].items()
+        },
+        prometheus_signal_gaps=dict(document["prometheus_signal_gaps"]),
+        prometheus_related_host=document["prometheus_related_host"],
+        node_correlations=tuple(NodeCorrelation(**link) for link in document["node_correlations"]),
     ), Finding.from_dict(document["condition_evidence"])

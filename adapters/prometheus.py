@@ -1,5 +1,6 @@
 """Prometheus HTTP API adapter with safety bounds and validation."""
 
+import json
 import logging
 import re
 import time
@@ -450,6 +451,46 @@ class PrometheusAdapter:
             increment_tool_calls("prometheus", "error")
             logger.error("Prometheus labels query failed: %s", e)
             raise PrometheusError(f"Prometheus labels query failed: {e}")
+
+    async def query_series(self, matches: list[str], start: str, end: str) -> list[dict[str, str]]:
+        """Read label sets for a small set of exact, incident-window selectors."""
+        if not 1 <= len(matches) <= 8:
+            raise PrometheusQueryValidationError("Series discovery requires 1 to 8 selectors")
+        for match in matches:
+            self.validate_promql(match)
+        self.validate_time_range(start, end)
+        client = await self._get_client()
+        if not self._circuit_breaker.allow_call():
+            raise PrometheusError("Prometheus circuit breaker open during series discovery")
+
+        started = time.monotonic()
+        params = [
+            ("start", start), ("end", end), ("limit", str(self.config.max_series)),
+            *(("match[]", match) for match in matches),
+        ]
+        try:
+            body = bytearray()
+            async with client.stream("GET", "/api/v1/series", params=params) as response:
+                response.raise_for_status()
+                async for chunk in response.aiter_bytes():
+                    self._validate_response_size(len(body) + len(chunk))
+                    body.extend(chunk)
+            payload = json.loads(body)
+            if not isinstance(payload, dict) or payload.get("status") != "success":
+                raise PrometheusError("Prometheus series discovery failed")
+            rows = payload.get("data")
+            if not isinstance(rows, list) or len(rows) > self.config.max_series:
+                raise PrometheusError("Prometheus series discovery returned an invalid result set")
+        except (httpx.HTTPError, ValueError, PrometheusError) as exc:
+            self._circuit_breaker.record_failure()
+            increment_tool_calls("prometheus_series", "error")
+            raise PrometheusError("Prometheus series discovery unavailable") from exc
+        finally:
+            observe_tool_call_duration("prometheus_series", time.monotonic() - started)
+
+        self._circuit_breaker.record_success()
+        increment_tool_calls("prometheus_series", "success")
+        return rows
 
     async def query_metric_catalog(self) -> dict[str, Any]:
         """Get the standard metric metadata catalog without label assumptions."""
