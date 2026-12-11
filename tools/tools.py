@@ -303,11 +303,19 @@ class ToolRegistry:
                 "type": "function",
                 "function": {
                     "name": "query_prometheus",
-                    "description": "Query Prometheus for metrics data",
+                    "description": (
+                        "Query numeric Prometheus samples. Keep the exact matchers supplied "
+                        "by metric discovery in every selector."
+                    ),
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "promql": {"type": "string", "description": "PromQL query expression"},
+                            "scope": {
+                                "type": "string",
+                                "description": "Scope from metric discovery, defaults to subject.",
+                                "enum": ["subject", "node", "cluster"],
+                            },
                             "start": {
                                 "type": "string",
                                 "description": "Start timestamp (ISO 8601/RFC3339)",
@@ -318,6 +326,32 @@ class ToolRegistry:
                             },
                         },
                         "required": ["promql", "start", "end"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "find_prometheus_metrics",
+                    "description": (
+                        "Search recorded metric series by name or keywords within an incident "
+                        "scope. Returns exact PromQL selectors, types and units for matching "
+                        "metrics. Use a different search for each observation you need."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "A metric name or a few signal keywords.",
+                            },
+                            "scope": {
+                                "type": "string",
+                                "enum": ["subject", "node", "cluster"],
+                                "description": "Scope shown in the incident catalog.",
+                            },
+                        },
+                        "required": ["query"],
                     },
                 },
             },
@@ -527,7 +561,9 @@ class ToolRegistry:
             return [
                 t
                 for t in tools
-                if t.get("function", {}).get("name") != "get_related_incidents"
+                if t.get("function", {}).get("name") not in {
+                    "get_related_incidents", "find_prometheus_metrics",
+                }
             ]
         return tools
 

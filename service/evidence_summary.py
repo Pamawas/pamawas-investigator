@@ -462,14 +462,16 @@ def _series_observation(name, points, unit, direct_up, format_timestamp) -> str:
     )
 
 
-def _playbook_interval(result, context, query_bounds) -> tuple[float, float] | None:
-    if not query_bounds or not context or result.get("signal_role") != "playbook":
+def _scoped_interval(result, context, query_bounds) -> tuple[float, float] | None:
+    if not query_bounds or not context or not context.started_at:
+        return None
+    if result.get("signal_role") != "scoped":
         return None
     end = parse_time(context.resolved_at).timestamp() if context.resolved_at else query_bounds[1]
     return parse_time(context.started_at).timestamp(), end
 
 
-def _playbook_timeline(points, unit, bounds: tuple[float, float] | None, format_timestamp) -> str:
+def _scoped_timeline(points, unit, bounds: tuple[float, float] | None, format_timestamp) -> str:
     if bounds is None:
         return ""
     onset, end = bounds
@@ -540,7 +542,7 @@ def metric_observations(
         caption = f"{operands[0].capitalize()} as a share of {operands[1].lower()}"
     unit = metric_unit(expression, metadata, catalog)
     direct_up = re.fullmatch(r"up\s*(?:\{[^{}]*\})?", expression.strip()) is not None
-    timeline = _playbook_interval(result, context, bounds)
+    timeline = _scoped_interval(result, context, bounds)
     observations = []
     for item, points in candidates[:2]:
         labels = item.get("metric", {})
@@ -548,7 +550,7 @@ def metric_observations(
         name = f"{caption} ({dimension})" if dimension else caption
         observations.append(
             _series_observation(name, points, unit, direct_up, format_timestamp)
-            + _playbook_timeline(points, unit, timeline, format_timestamp)
+            + _scoped_timeline(points, unit, timeline, format_timestamp)
         )
     return " ".join(observations)
 

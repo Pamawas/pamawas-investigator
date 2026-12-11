@@ -58,8 +58,7 @@ def _snapshot(context, budget=8192):
 
 def test_snapshot_captures_typed_scope_and_candidate_choices():
     context = incident()
-    context.prometheus_bindings = {"queue_depth": {"scope": "alpha  queue", "job": "exporter"}}
-    context.prometheus_signal_gaps = {"Queue latency": "no_series_for_subject"}
+    context.prometheus_scopes = {"subject": [{"scope": "alpha  queue", "job": "exporter"}]}
     context.prometheus_related_host = "worker-a"
     context.node_correlations = (NodeCorrelation(
         "inc_neighbor", "Node pressure", "cluster", "worker-a",
@@ -71,14 +70,13 @@ def test_snapshot_captures_typed_scope_and_candidate_choices():
     assert "raw_payload" not in document["scope_events"][0]
     assert "must never reach the snapshot" not in serialized
     assert document["candidate_decisions"]["selected_candidates"][0]["provider"] == "loki"
-    assert document["candidate_decisions"]["selected_candidates"][1]["reason"] == "alert_expression"
+    assert document["catalog_candidates"]["prometheus_scopes"] == ["subject"]
     assert document["incident"]["node_correlations"][0]["incident_id"] == "inc_neighbor"
 
     restored, condition = restore_context_snapshot(frozen, context, PROMPT_VERSION)
     assert restored.affected_services == ["alpha  queue"]
     assert restored.events[0]["labels"] == {"scope": "alpha  queue"}
-    assert restored.prometheus_bindings == context.prometheus_bindings
-    assert restored.prometheus_signal_gaps == context.prometheus_signal_gaps
+    assert restored.prometheus_scopes == context.prometheus_scopes
     assert restored.prometheus_related_host == "worker-a"
     assert restored.node_correlations == context.node_correlations
     assert "80%" in alert_observation(restored, str)[0]
@@ -168,7 +166,7 @@ async def test_retries_reuse_the_pinned_prompt_and_policy_versions(investigator)
     assert attempts[1][2].investigation_policies == (policy,)
     assert attempts[1][3]["context_snapshot_hash"] == stored["context_hash"]
     assert attempts[1][3]["prompt_builder_version"] == PROMPT_VERSION
-    assert "prometheus_required_matchers" in attempts[1][0][2]["content"]
+    assert '"prometheus_scopes":["subject"]' in attempts[1][0][2]["content"]
     investigator._get_incident_context.assert_called_once_with("inc_1")
     investigator._evaluate_condition.assert_awaited_once()
     investigator._loki_coverage.assert_awaited_once()

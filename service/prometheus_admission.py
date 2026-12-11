@@ -8,8 +8,7 @@ from itertools import pairwise
 
 from models import IncidentContext
 from service.metric_semantics import metric_semantic_terms
-from service.playbooks import bound_signals, signal_descriptor
-from service.provider_schema import exact_selector
+from service.provider_schema import alert_labels_from_context, exact_selector
 
 _NAME_PATTERN = r"[A-Za-z_:][A-Za-z0-9_:]*"
 _NAME = re.compile(_NAME_PATTERN)
@@ -38,7 +37,8 @@ _AGGREGATIONS = frozenset({
 # not bind a telemetry source to an alert instance.
 _ALERT_METADATA = frozenset({
     "actionable", "alert", "alertname", "component", "domain", "grafana_folder", "owner",
-    "datasource_uid", "ref_id", "receiver", "rule", "rulename", "rule_uid", "severity", "team",
+    "datasource_uid", "grafana_fingerprint", "ref_id", "receiver", "rule", "rulename", "rule_uid",
+    "severity", "team",
 })
 _QUALIFIERS = frozenset({
     "cluster", "environment", "env", "job", "namespace", "node", "platform",
@@ -265,9 +265,12 @@ def scoped_alert_expression(context: IncidentContext) -> str | None:
 
 def source_prometheus_scope(context: IncidentContext) -> dict[str, str]:
     """Select the source's narrow labels, using its exporter identity when present."""
-    if context.condition_ref is None:
-        return {}
-    source = context.condition_ref.labels
+    source = (
+        context.condition_ref.labels if context.condition_ref else alert_labels_from_context(
+            None,
+            (event["labels"] for event in context.events if isinstance(event.get("labels"), dict)),
+        )
+    )
     bindings = {
         key: value for key, value in source.items()
         if value and _LABEL.fullmatch(key) and key not in _ALERT_METADATA | _QUALIFIERS
@@ -280,9 +283,6 @@ def source_prometheus_scope(context: IncidentContext) -> dict[str, str]:
 
 
 def prometheus_metric_descriptor(context: IncidentContext, metric: str) -> dict:
-    for signal, name in bound_signals(context):
-        if name == metric:
-            return signal_descriptor(context, signal, name)
     return context.telemetry_catalog.get("prometheus", {}).get(metric, {})
 
 
@@ -293,7 +293,7 @@ def scoped_metric_expression(
     if not _NAME.fullmatch(name):
         return None
     if selector is None:
-        scope = context.prometheus_bindings.get(name) or source_prometheus_scope(context)
+        scope = source_prometheus_scope(context)
         if not scope:
             return None
         selector = exact_selector(scope)
@@ -306,13 +306,6 @@ def scoped_metric_expression(
         except PrometheusAdmissionError:
             return None
     return expression
-
-
-def playbook_queries(context: IncidentContext) -> Iterator[dict]:
-    for signal, metric in bound_signals(context):
-        descriptor = signal_descriptor(context, signal, metric)
-        if expression := scoped_metric_expression(metric, descriptor, context):
-            yield {**descriptor, "promql": expression}
 
 
 def _require_selector_scope(selector: _Selector, context: IncidentContext) -> None:
@@ -347,6 +340,8 @@ class PrometheusAdmission:
     selectors: tuple[_Selector, ...]
     qualifiers: dict[str, str]
     allow_aggregate: bool
+    scope: str | None = None
+    unregistered: tuple[_Selector, ...] = ()
 
     @property
     def metrics(self) -> tuple[str, ...]:
@@ -365,13 +360,16 @@ class PrometheusAdmission:
         )
 
     def coverage(self) -> dict:
-        return {
+        coverage = {
             "validated": True, "method": "admitted_promql",
             "selectors": [
                 {"metric": item.metric, "matchers": item.exact, "discovered": item.discovered}
                 for item in self.selectors
             ],
         }
+        if self.scope is not None:
+            coverage["scope"] = self.scope
+        return coverage
 
 
 def _admit_selector(
@@ -383,11 +381,6 @@ def _admit_selector(
 ) -> _Selector:
     """Validate one selector's metric, qualifiers and subject scope."""
     metric = selector.metric
-    if binding := context.prometheus_bindings.get(metric):
-        if all(selector.exact.get(key) == value for key, value in binding.items()):
-            return replace(selector, discovered=True)
-        if metric not in references:
-            raise PrometheusAdmissionError("prometheus_selector_missing_discovered_binding")
     # Prometheus generates up itself, so exporter metadata may omit it.
     if metric not in references and metric not in catalog and metric != "up":
         raise PrometheusAdmissionError("prometheus_metric_outside_pinned_catalog")
@@ -401,7 +394,23 @@ def _admit_selector(
     return selector
 
 
-def admit_prometheus_query(expression: str, context: IncidentContext) -> PrometheusAdmission:
+def _admit_scoped_selectors(
+    selectors: list[_Selector], context: IncidentContext, scope: str,
+) -> tuple[_Selector, ...]:
+    scopes = context.prometheus_scopes or {}
+    alternatives = scopes.get(scope) if isinstance(scope, str) else None
+    if not alternatives:
+        raise PrometheusAdmissionError("prometheus_scope_unavailable")
+    for selector in selectors:
+        if not any(all(selector.exact.get(key) == value for key, value in matchers.items())
+                   for matchers in alternatives):
+            raise PrometheusAdmissionError("prometheus_selector_outside_incident_scope")
+    return tuple(replace(selector, discovered=True) for selector in selectors)
+
+
+def admit_prometheus_query(
+    expression: str, context: IncidentContext, scope: str = "subject",
+) -> PrometheusAdmission:
     tokens = _tokens(expression)
     try:
         selectors = _selectors(tokens)
@@ -418,9 +427,11 @@ def admit_prometheus_query(expression: str, context: IncidentContext) -> Prometh
         key: value for key, value in (ref.labels.items() if ref else ())
         if key not in _ALERT_METADATA and not key.startswith("__")
     }
-    admitted = tuple(
-        _admit_selector(selector, context, catalog, references, qualifiers)
-        for selector in selectors
+    scoped = context.prometheus_scopes is not None
+    admitted = (
+        _admit_scoped_selectors(selectors, context, scope) if scoped else
+        tuple(_admit_selector(selector, context, catalog, references, qualifiers)
+              for selector in selectors)
     )
     if any(
         _is_gauge(prometheus_metric_descriptor(context, metric))
@@ -432,4 +443,9 @@ def admit_prometheus_query(expression: str, context: IncidentContext) -> Prometh
         qualifiers,
         any(token in _AGGREGATIONS and following in {"(", "by", "without"}
             for token, following in pairwise(tokens)),
+        scope=scope if scoped else None,
+        unregistered=tuple(
+            selector for selector in admitted
+            if scoped and selector.metric not in catalog and selector.metric not in references
+        ),
     )

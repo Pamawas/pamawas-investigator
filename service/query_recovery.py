@@ -13,9 +13,7 @@ from typing import Any
 from adapters import LokiError, PrometheusError
 from models import IncidentContext, ToolResult
 from service.metric_semantics import metric_semantic_terms
-from service.playbooks import playbook_for
 from service.prometheus_admission import (
-    playbook_queries,
     scoped_alert_expression,
     scoped_metric_expression,
     source_prometheus_scope,
@@ -725,8 +723,7 @@ class QueryRecovery:
             remaining -= sum(call.tool_name == "query_loki" for call in self.calls[before:])
         if remaining <= 0 or self.tools._prometheus_adapter is None:
             return
-        if self.context.telemetry_catalog_revision_id and playbook_for(self.context):
-            await self.collect_playbook(remaining)
+        if self.context.prometheus_scopes is not None:
             return
         expression = scoped_alert_expression(self.context) or ""
         await self.recover_related_prometheus(
@@ -734,19 +731,6 @@ class QueryRecovery:
             primary_needed=not any(_has_series(call.result) for call in self.calls
                                    if call.tool_name == "query_prometheus"),
         )
-
-    async def collect_playbook(self, attempt_limit: int) -> None:
-        """Run the discovered queries that have not been tried for this window."""
-        start, end = investigation_window(self.context)
-        for descriptor in playbook_queries(self.context):
-            if attempt_limit <= 0:
-                break
-            expression = descriptor["promql"]
-            arguments = {"promql": expression, "start": start, "end": end}
-            if prometheus_query_key(arguments) in self._prometheus_results:
-                continue
-            await self._query_metric(descriptor, expression, start, end, "playbook")
-            attempt_limit -= 1
 
     async def recover_loki(self) -> None:
         coverage = await loki_target_coverage(self.tools._loki_adapter, self.context)
@@ -767,8 +751,7 @@ class QueryRecovery:
         result["target_coverage"] = coverage
 
     async def recover_prometheus(self, candidates: list[dict]) -> None:
-        if self.context.telemetry_catalog_revision_id and playbook_for(self.context):
-            await self.collect_playbook(3)
+        if self.context.prometheus_scopes is not None:
             return
         selector = await self.prometheus_selector()
         if selector is None:
@@ -810,8 +793,7 @@ class QueryRecovery:
         primary_needed: bool = False,
     ) -> None:
         """Query up to two changing, semantically distinct target signals."""
-        if self.context.telemetry_catalog_revision_id and playbook_for(self.context):
-            await self.collect_playbook(attempt_limit)
+        if self.context.prometheus_scopes is not None:
             return
         selector = await self._related_prometheus_selector(selector)
         if selector is None:

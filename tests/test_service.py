@@ -1845,7 +1845,7 @@ def test_system_prompt_is_source_agnostic_and_evidence_grounded(investigator):
     assert "PROMETHEUS AND LOKI STEERING" in prompt
     assert "Use query_prometheus to establish" in prompt
     assert "Use query_loki over the same target and time window" in prompt
-    assert "call get_prometheus_labels once" in prompt
+    assert "Use find_prometheus_metrics" in prompt
     assert "Call get_loki_labels once" in prompt
     assert "Metrics describe what changed; logs may explain why" in prompt
     assert "Never repeat catalogs or treat them as evidence" in prompt
@@ -2621,6 +2621,84 @@ async def test_prometheus_tool_reuses_prefetch_after_clipping_incident_window(in
     )
     assert outcome.fresh
     assert adapter.query_range.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_prometheus_admission_rejection_is_reused_across_windows(investigator):
+    context = IncidentContext(
+        "inc_host", "Host High Memory", started_at="2026-12-06T03:00:00Z",
+        resolved_at="2026-12-06T03:10:00Z", telemetry_catalog_revision_id="catalog",
+        loki_target_coverage={"validated": False, "reason": "no_stream_for_subject"},
+    )
+    state = InvestigationState(context.incident_id, [], [], context=context)
+    adapter = investigator.tools._prometheus_adapter
+    adapter.query_range = AsyncMock()
+    messages = []
+
+    for attempt in range(investigator.MAX_REQUIRED_QUERY_FAILURES + 1):
+        plan = investigator._build_turn_plan(state, False, None, False)
+        assert plan.forced_required_query == ("query_prometheus" if attempt else None)
+        query = tool_call("query_prometheus", {
+            "promql": 'up {cluster="virtualization", id="node/compute-1"}',
+            "start": f"2026-12-06T02:{40 + attempt}:00Z",
+            "end": f"2026-12-06T03:0{attempt + 1}:00Z",
+        })
+        outcome = await investigator._process_turn_tool_call(
+            query, context.incident_id, "replay", state, messages, plan, None, None, False,
+        )
+        assert not outcome.fresh
+        await investigator._finish_forced_query_turn(
+            context.incident_id, "replay", state, messages, plan,
+            outcome.forced_required_succeeded, False,
+        )
+
+    adapter.query_range.assert_not_awaited()
+    assert state.tool_call_count == 1
+    assert state.repeated_queries == investigator.MAX_REQUIRED_QUERY_FAILURES
+    assert state.tool_calls[0].result["reason"] == "prometheus_metric_outside_incident_domain"
+    final_plan = investigator._build_turn_plan(state, False, None, False)
+    assert final_plan.force_submit
+    assert final_plan.tools is None
+
+
+@pytest.mark.asyncio
+async def test_empty_scoped_query_keeps_metric_search_available_during_retries(investigator):
+    start, end = "2026-12-06T02:55:00Z", "2026-12-06T03:10:00Z"
+    subject = {"host_id": "alpha", "cluster": "prod"}
+    node = {"node": "worker-a", "cluster": "prod"}
+    context = IncidentContext(
+        "inc", "Task latency", started_at="2026-12-06T03:00:00Z", resolved_at=end,
+        telemetry_catalog_revision_id="catalog",
+        telemetry_catalog={"prometheus": {"task_delay": {}, "scheduler_wait": {}}},
+        prometheus_scopes={"subject": [subject], "node": [node]},
+        loki_target_coverage={"validated": False, "reason": "no_stream_for_subject"},
+    )
+    state = InvestigationState(context.incident_id, [], [], context=context)
+    adapter = investigator.tools._prometheus_adapter
+    adapter.query_range = AsyncMock(return_value={"status": "success", "data": {"result": []}})
+    adapter.query_series = AsyncMock(return_value=[{"__name__": "scheduler_wait", **node}])
+    messages = []
+    call = tool_call("query_prometheus", {
+        "promql": 'task_delay{host_id="alpha",cluster="prod"}', "start": start, "end": end,
+    })
+    outcome = await investigator._process_turn_tool_call(
+        call, "inc", "replay", state, messages,
+        investigator._build_turn_plan(state, False, None, False), None, None, False,
+    )
+    assert not outcome.fresh
+    plan = investigator._build_turn_plan(state, False, None, False)
+    assert plan.forced_required_query == "query_prometheus"
+    assert [tool["function"]["name"] for tool in plan.tools] == [
+        "query_prometheus", "find_prometheus_metrics",
+    ]
+
+    await investigator._process_turn_tool_call(
+        tool_call("find_prometheus_metrics", {"query": "wait", "scope": "node"}),
+        "inc", "replay", state, messages, plan, None, None, False,
+    )
+    result = json.loads(messages[-1]["content"])
+    assert result["data"][0]["promql"] == 'scheduler_wait{cluster="prod",node="worker-a"}'
+    assert adapter.query_range.await_count == 1
 
 
 def test_submit_findings_is_never_served_from_cache(investigator):

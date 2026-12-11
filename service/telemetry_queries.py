@@ -1,13 +1,16 @@
 """Execute telemetry queries through the shared admission and evidence boundary."""
 
+import asyncio
 import json
 import math
 import re
 from datetime import UTC, datetime
 
+from adapters import PrometheusError
 from models import IncidentContext
 from service.prometheus_admission import (
     COUNTER_FUNCTION_ON_GAUGE,
+    PrometheusAdmission,
     PrometheusAdmissionError,
     admit_prometheus_query,
     counter_function_uses_gauge,
@@ -15,6 +18,7 @@ from service.prometheus_admission import (
     prometheus_metric_descriptor,
     source_prometheus_scope,
 )
+from service.provider_schema import exact_selector
 from service.telemetry_observations import (
     admitted_observations,
     bound_query_window,
@@ -34,10 +38,11 @@ def prometheus_query_key(
     context: IncidentContext | None = None,
     *,
     now: datetime | None = None,
-) -> tuple[str, str, str] | None:
+) -> tuple[str, str, str, str] | None:
     """Use the effective window for a lookup and the recorded window for a stored result."""
     expression = arguments.get("promql")
-    if not isinstance(expression, str):
+    scope = arguments.get("scope", "subject")
+    if not isinstance(expression, str) or not isinstance(scope, str):
         return None
     try:
         if now is not None:
@@ -49,19 +54,18 @@ def prometheus_query_key(
         )
     except (KeyError, ValueError):
         return None
-    return normalized_promql(expression), start, end
+    return normalized_promql(expression), start, end, scope
 
 
-async def query_prometheus_observations(
-    adapter, arguments: dict, context: IncidentContext | None, metadata: dict | None = None,
-) -> dict:
-    expression = arguments["promql"]
+def _prometheus_admission(
+    expression: str, context: IncidentContext | None, metadata: dict | None, scope: str,
+) -> PrometheusAdmission | dict | None:
     admission = None
     # The full investigation path always pins a catalog. Standalone adapter
     # callers and historical verification helpers may have no incident scope.
     try:
         if context is not None and context.telemetry_catalog_revision_id:
-            admission = admit_prometheus_query(expression, context)
+            admission = admit_prometheus_query(expression, context, scope)
         if counter_function_uses_gauge(expression, metadata):
             raise PrometheusAdmissionError(COUNTER_FUNCTION_ON_GAUGE)
     except PrometheusAdmissionError as exc:
@@ -69,16 +73,62 @@ async def query_prometheus_observations(
             "status": "error",
             "reason": exc.reason,
             "required_matchers": source_prometheus_scope(context) if context else {},
+            "_admission_rejected": bool(context and context.telemetry_catalog_revision_id),
         }
-        if context and context.prometheus_bindings:
-            result["discovered_matchers"] = context.prometheus_bindings
+        if context and context.prometheus_scopes is not None:
+            result["available_scopes"] = sorted(context.prometheus_scopes)
         if exc.reason == COUNTER_FUNCTION_ON_GAUGE:
             result["error"] = "Query the gauge directly or use a function that accepts gauges."
         return result
+    return admission
+
+
+async def _verify_metric_names(adapter, admission: PrometheusAdmission, arguments: dict) -> dict:
+    """Confirm each metric missing from the metadata catalog in the scoped series index."""
+    probes = {
+        selector.metric + exact_selector({
+            key: value for key, value in selector.exact.items() if key != "__name__"
+        })
+        for selector in admission.unregistered
+    }
+    if len(probes) > 8:
+        return {"status": "error", "reason": "prometheus_series_discovery_limit"}
+    try:
+        async with asyncio.timeout(6):
+            rows = await adapter.query_series(sorted(probes), arguments["start"], arguments["end"])
+    except (PrometheusError, TimeoutError):
+        return {"status": "error", "reason": "prometheus_series_unavailable"}
+    for selector in admission.unregistered:
+        if not any(isinstance(row, dict) and row.get("__name__") == selector.metric
+                   and all(row.get(key) == value for key, value in selector.exact.items())
+                   for row in rows):
+            return {"status": "empty", "reason": "no_series_for_subject"}
+    return {}
+
+
+def _mark_prometheus_scope(result: dict, scope: str, context: IncidentContext) -> None:
+    result["signal_role"] = "scoped"
+    if scope == "node":
+        result["incident_relationship"] = f"on the related node ({context.prometheus_related_host})"
+    elif scope == "cluster":
+        result["incident_relationship"] = "within the incident's cluster"
+
+
+async def query_prometheus_observations(
+    adapter, arguments: dict, context: IncidentContext | None, metadata: dict | None = None,
+) -> dict:
+    expression = arguments["promql"]
+    scope = arguments.get("scope", "subject")
+    admission = _prometheus_admission(expression, context, metadata, scope)
+    if isinstance(admission, dict):
+        return admission
 
     bounds = _query_bounds(arguments, context)
     if isinstance(bounds, dict):
         return bounds
+    if admission and admission.unregistered:
+        if unavailable := await _verify_metric_names(adapter, admission, arguments):
+            return unavailable
     result = await adapter.query_range(expression, arguments["start"], arguments["end"])
     if admission is not None and metadata is None:
         metrics = admission.metrics
@@ -90,6 +140,8 @@ async def query_prometheus_observations(
     )
     if metadata and (relationship := metadata.get("relationship")):
         observations["incident_relationship"] = relationship
+    if admission and admission.scope is not None:
+        _mark_prometheus_scope(observations, admission.scope, context)
     return observations
 
 

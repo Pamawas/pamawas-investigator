@@ -69,7 +69,9 @@ def test_discovered_subject_binding_authorizes_the_cadvisor_source():
         "pod": pod, "namespace": "services", "container": "ecoguardian",
         "instance": "kube-3", "job": "kube_cadvisor", "cluster": "kube_cluster",
     }
-    context.prometheus_bindings["container_memory_working_set_bytes"] = labels
+    context.prometheus_scopes = {"subject": [
+        {key: labels[key] for key in ("cluster", "pod", "namespace", "container")},
+    ]}
     admitted = admit_prometheus_query(expression, context)
 
     assert admitted.metrics == ("container_memory_working_set_bytes",)

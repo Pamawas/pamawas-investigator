@@ -226,8 +226,8 @@ class IncidentContext:
     telemetry_catalog_revision_id: str | None = None
     telemetry_catalog_content_hash: str | None = None
     loki_target_coverage: dict[str, Any] | None = None
-    prometheus_bindings: dict[str, dict[str, str]] = field(default_factory=dict)
-    prometheus_signal_gaps: dict[str, str] = field(default_factory=dict)
+    # Alternatives within a scope name identify the same incident resource.
+    prometheus_scopes: dict[str, list[dict[str, str]]] | None = None
     prometheus_related_host: str | None = None
     node_correlations: tuple[NodeCorrelation, ...] = ()
     investigation_policies: tuple[InvestigationPolicy, ...] = ()
