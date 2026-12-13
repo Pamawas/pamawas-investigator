@@ -207,6 +207,17 @@ def metric_caption(expression: str, metadata: dict) -> str:
     generic word overlap made unrelated values look like the alert's primary
     measurement (for example, rendering Ceph used bytes as latency).
     """
+    operands = list(dict.fromkeys(_METRIC_REFERENCE.findall(expression)))
+    if len(operands) > 1:
+        code = _strip_outer_parentheses(expression)
+        subtraction = _top_level_operator_positions(code, "-")
+        if len(subtraction) == 1 and len(operands) == 2:
+            split = subtraction[0]
+            expressions = code[:split], code[split + 1:]
+            if not any(_has_top_level_arithmetic(part) for part in expressions):
+                left, right = [metric_caption(name, {}) for name in operands]
+                return f"{left} minus {right.lower()}"
+        return "Calculated metric"
     name = metadata.get("name")
     if not name:
         names = _METRIC_NAME.findall(expression)

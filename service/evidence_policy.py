@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, replace
 
 from models import EvidenceSource, EvidenceType, Finding, IncidentContext
+from service.prometheus_admission import prometheus_metric_names
 
 _TERM = re.compile(r"[a-z0-9]+")
 _QUERY_WINDOW = re.compile(r"\s+\[[^\[\]]+\s+to\s+[^\[\]]+\]\s*$")
@@ -108,6 +109,10 @@ _NON_DIRECT_OBSERVATION_SOURCES = frozenset(
         EvidenceSource.SYSTEM,
     }
 )
+_REPORTING_TERMS = frozenset({
+    "across", "alarm", "alert", "cluster", "firing", "measured", "node", "nodes",
+    "notification", "scope", "sustained", "threshold", "triggering", "within",
+})
 
 
 def _term_key(term: str) -> str:
@@ -125,7 +130,7 @@ def _meaningful_terms(text: str) -> set[str]:
     return {
         _term_key(term)
         for term in _TERM.findall((text or "").lower())
-        if len(term) >= 3 and not term.isdigit() and term not in _GENERIC_TERMS
+        if len(term) >= 3 and not term.isdigit() and term not in _GENERIC_TERMS | _REPORTING_TERMS
     }
 
 
@@ -155,9 +160,10 @@ _CAUSE_FOLLOWS = re.compile(r"\b(?:caused by|due to|because of|resulted from|att
 _EFFECT_FOLLOWS = re.compile(
     r"(?<=\w)\s+(?:caused|triggered|led to|resulted in|increased|reduced|prevented)\b"
 )
+_ALERT_EFFECT = re.compile(r"\b(?:alert|alarm|notification)\b")
 
 
-def _mechanism_terms(content: str) -> tuple[set[str], set[str]]:
+def _causal_terms(content: str, premise: set[str]) -> tuple[set[str], set[str]]:
     proposition = _SUPPORT_CLAUSE.split(content.lower(), maxsplit=1)[0]
     parts = _CAUSE_FOLLOWS.split(proposition, maxsplit=1)
     if len(parts) == 2:
@@ -165,7 +171,17 @@ def _mechanism_terms(content: str) -> tuple[set[str], set[str]]:
     else:
         parts = _EFFECT_FOLLOWS.split(proposition, maxsplit=1)
         mechanism, effect = parts if len(parts) == 2 else (proposition, "")
-    return _meaningful_terms(mechanism) - _meaningful_terms(effect), _meaningful_terms(proposition)
+    effect_terms = _meaningful_terms(effect)
+    if _ALERT_EFFECT.search(effect) and not (effect_terms - premise):
+        return set(), set()
+    return _meaningful_terms(mechanism) - effect_terms - premise, effect_terms - premise
+
+
+def _prometheus_operands(identity: tuple[str, str]) -> frozenset[str]:
+    source, detail = identity
+    if source == "prometheus" and detail.startswith(("query_prometheus: ", "query: ")):
+        return prometheus_metric_names(detail.split(": ", 1)[1])
+    return frozenset()
 
 
 @dataclass(frozen=True)
@@ -180,7 +196,7 @@ class CausalSupport:
 class EvidencePolicy:
     """One causal contract shared by prompt generation and final validation."""
 
-    version: str = "causal-evidence-v1"
+    version: str = "causal-evidence-v2"
     likely_cause_min_facts: int = 2
     likely_cause_min_dimensions: int = 2
     hypothesis_min_facts: int = 1
@@ -205,7 +221,8 @@ class EvidencePolicy:
             "not a mechanism.\n"
             "- A cause can be supported by one provider. Cite the observed signal terms that "
             "connect each supporting fact to the mechanism; the incident title and target "
-            "identity are premise/scope, not causal support.\n"
+            "identity are premise/scope, not causal support. Explain the underlying change. "
+            "An alert firing or another calculation of the same metric adds no support.\n"
         )
 
     def support(
@@ -216,15 +233,17 @@ class EvidencePolicy:
     ) -> CausalSupport:
         """Return distinct facts semantically connected to the candidate mechanism."""
         ignored = _premise_terms(context)
-        mechanism_terms, proposition_terms = _mechanism_terms(candidate.content)
-        mechanism_terms -= ignored
+        mechanism_terms, effect_terms = _causal_terms(candidate.content, ignored)
         if not mechanism_terms:
             return CausalSupport((), frozenset())
 
         indexes: list[int] = []
         dimensions: set[str] = set()
         identities: set[tuple[str, str]] = set()
+        metrics: set[str] = set()
+        claim_terms = mechanism_terms | effect_terms
         observed_mechanism = False
+        observed_effect = not effect_terms
         for index, fact in enumerate(facts):
             if (
                 fact.type is not EvidenceType.FACT
@@ -234,15 +253,19 @@ class EvidencePolicy:
             identity = _observation_identity(fact)
             if identity in identities:
                 continue
-            observed = _meaningful_terms(fact.content) - ignored
-            shared = proposition_terms.intersection(observed)
-            if not shared:
+            observation = fact.content.partition(" This was measured ")[0]
+            observed = _meaningful_terms(observation)
+            shared = claim_terms.intersection(observed)
+            operands = _prometheus_operands(identity)
+            if not shared or metrics.intersection(operands):
                 continue
             identities.add(identity)
+            metrics.update(operands)
             indexes.append(index)
             dimensions.update(shared)
             observed_mechanism |= bool(mechanism_terms.intersection(observed))
-        if not observed_mechanism:
+            observed_effect |= bool(effect_terms.intersection(observed))
+        if not observed_mechanism or not observed_effect:
             return CausalSupport((), frozenset())
         return CausalSupport(tuple(indexes), frozenset(dimensions))
 
@@ -256,6 +279,7 @@ class EvidencePolicy:
         support = self.support(candidate, facts, context)
         supported = len(support.fact_indexes)
         links = list(support.fact_indexes)
+        candidate = _with_support_provenance(candidate, facts, links)
 
         if candidate.type is EvidenceType.LIKELY_CAUSE:
             confirmed = (
@@ -291,6 +315,13 @@ class EvidencePolicy:
                 supports_evidence=links,
             )
         return None
+
+
+def _with_support_provenance(candidate: Finding, facts: list[Finding], links: list[int]) -> Finding:
+    if not candidate.source_detail.startswith("synthesis from "):
+        return candidate
+    details = [facts[index].source_detail for index in links if facts[index].source_detail]
+    return replace(candidate, source_detail="synthesis from " + "; ".join(details))
 
 
 EVIDENCE_POLICY = EvidencePolicy()

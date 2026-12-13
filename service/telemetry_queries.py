@@ -38,11 +38,11 @@ def prometheus_query_key(
     context: IncidentContext | None = None,
     *,
     now: datetime | None = None,
-) -> tuple[str, str, str, str] | None:
+) -> tuple[str, str, str, str | None] | None:
     """Use the effective window for a lookup and the recorded window for a stored result."""
     expression = arguments.get("promql")
-    scope = arguments.get("scope", "subject")
-    if not isinstance(expression, str) or not isinstance(scope, str):
+    scope = arguments.get("scope")
+    if not isinstance(expression, str) or (scope is not None and not isinstance(scope, str)):
         return None
     try:
         if now is not None:
@@ -58,7 +58,7 @@ def prometheus_query_key(
 
 
 def _prometheus_admission(
-    expression: str, context: IncidentContext | None, metadata: dict | None, scope: str,
+    expression: str, context: IncidentContext | None, metadata: dict | None, scope: str | None,
 ) -> PrometheusAdmission | dict | None:
     admission = None
     # The full investigation path always pins a catalog. Standalone adapter
@@ -118,7 +118,7 @@ async def query_prometheus_observations(
     adapter, arguments: dict, context: IncidentContext | None, metadata: dict | None = None,
 ) -> dict:
     expression = arguments["promql"]
-    scope = arguments.get("scope", "subject")
+    scope = arguments.get("scope")
     admission = _prometheus_admission(expression, context, metadata, scope)
     if isinstance(admission, dict):
         return admission

@@ -112,7 +112,7 @@ async def _investigate(
                             f"rate({by_name[name]['promql']}[5m])" if name.endswith("_total")
                             else by_name[name]["promql"]
                         ),
-                        "scope": scope, "start": "2026-12-06T02:55:00Z",
+                        "start": "2026-12-06T02:55:00Z",
                         "end": "2026-12-06T03:15:00Z",
                     }, f"measure-{index}-{name}") for name in expected
                 ])
@@ -313,4 +313,27 @@ async def test_model_discovers_unfamiliar_metrics_by_metadata_and_series_name(in
         'drive_motor_current_amperes{asset_code="machine-6",cluster="line-a"}',
     ):
         with pytest.raises(PrometheusAdmissionError, match="outside_incident_scope"):
-            admit_prometheus_query(expression, context)
+            admit_prometheus_query(expression, context, scope="subject")
+    with pytest.raises(PrometheusAdmissionError, match="outside_incident_scope"):
+        admit_prometheus_query(
+            'drive_motor_current_amperes{asset_code="machine-6",cluster="line-a"}', context,
+        )
+
+
+@pytest.mark.asyncio
+async def test_cluster_aggregate_alert_can_discover_its_members(investigator):
+    context = _context("Pod Stuck Pending", {"cluster": "workloads"})
+    provider = PrometheusFixture({
+        "kube_pod_status_phase": {
+            "cluster": "workloads", "namespace": "apps", "pod": "worker-1", "phase": "Pending",
+        },
+    })
+
+    findings, _ = await _investigate(investigator, context, provider, [
+        ("cluster", "pod phase", ("kube_pod_status_phase",)),
+    ])
+
+    assert context.prometheus_scopes == {"cluster": [{"cluster": "workloads"}]}
+    assert provider.range_queries == ['kube_pod_status_phase{cluster="workloads"}']
+    assert any(f.source is EvidenceSource.PROMETHEUS and f.type is EvidenceType.FACT
+               for f in findings)

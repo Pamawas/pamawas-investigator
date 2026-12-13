@@ -112,7 +112,7 @@ from tools import InvestigatorTools, ToolRegistry
 
 logger = logging.getLogger(__name__)
 
-PROMPT_VERSION = "pamawas-investigator-v35"
+PROMPT_VERSION = "pamawas-investigator-v36"
 
 _FULL_INVESTIGATION_DATA_TOOLS = ("query_prometheus", "query_loki")
 _VERIFICATION_DATA_TOOLS = ("query_prometheus",)
@@ -282,7 +282,22 @@ def _select_relevant_prometheus_calls(
         priority.get(item[2].result.get("signal_role"), 3),
         -item[1], item[0],
     ))
-    return [item[2] for item in selected[:limit]]
+    return _retain_prometheus_scopes([item[2] for item in selected], limit)
+
+
+def _retain_prometheus_scopes(calls: list[ToolResult], limit: int) -> list[ToolResult]:
+    """Reserve a finding for each measured scope before filling the remaining slots."""
+    scopes = {}
+    for index, call in enumerate(calls):
+        coverage = call.result.get("target_coverage")
+        if isinstance(coverage, dict) and (name := coverage.get("scope")) in {
+            "subject", "node", "cluster",
+        }:
+            scopes.setdefault(name, index)
+    required = set(list(scopes.values())[:limit])
+    extras = (index for index in range(len(calls)) if index not in required)
+    include = required.union(itertools.islice(extras, limit - len(required)))
+    return [calls[index] for index in sorted(include)]
 
 
 def _loki_relevance_score(call: ToolResult, context: IncidentContext | None) -> int:
@@ -2850,9 +2865,10 @@ class PamawasInvestigator:
             "telemetry, its magnitude, when it began, how it changed, and whether it recovered.\n"
             "Prefer the alert's original expression and identifiers when available.\n"
             "- Use find_prometheus_metrics with a metric name or a few words for the signal "
-            "you want to measure. Search the subject first, then search another listed scope "
+            "you want to measure. Start with the subject when available, then use another scope "
             "when its topology can test a mechanism. Compare those timelines with the subject "
-            "and identify the resource each observation measures.\n"
+            "and identify the resource each observation measures. For alerts scoped to a "
+            "cluster, identify affected members from the data before narrowing queries.\n"
             "- Use query_loki over the same target and time window to look for discrete errors, "
             "restarts, state changes, saturation messages, dependency failures, or other events "
             "that can explain or contradict the metric timeline.\n"
@@ -3447,11 +3463,15 @@ class PamawasInvestigator:
     async def _execute_prometheus_search(
         self, arguments: dict, verification: bool, context: IncidentContext | None,
     ):
-        text, scope = arguments.get("query"), arguments.get("scope", "subject")
+        text, scope = arguments.get("query"), arguments.get("scope")
         if verification or context is None or not context.started_at:
             return self._tool_error("Metric search requires a full investigation context")
         if not isinstance(text, str) or not 0 < len(text.strip()) <= 160:
             return self._tool_error("Specify a metric name or keywords up to 160 characters")
+        if scope is None:
+            available = context.prometheus_scopes or {}
+            scope = next((name for name in ("subject", "cluster", "node") if name in available),
+                         "subject")
         if not isinstance(scope, str):
             return self._tool_error("Metric search scope must be a string")
         result = await search_prometheus_metrics(
@@ -3596,7 +3616,7 @@ class PamawasInvestigator:
         if isinstance(expression, str) and all(arguments.get(key) is not None for key in (
             "start", "end",
         )):
-            scope = json.dumps(arguments.get("scope", "subject"), sort_keys=True, default=str)
+            scope = json.dumps(arguments.get("scope"), sort_keys=True, default=str)
             return f"query_prometheus_rejection:{scope}:{normalized_promql(expression)}"
         return None
 

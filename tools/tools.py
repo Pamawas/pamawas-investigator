@@ -313,7 +313,8 @@ class ToolRegistry:
                             "promql": {"type": "string", "description": "PromQL query expression"},
                             "scope": {
                                 "type": "string",
-                                "description": "Scope from metric discovery, defaults to subject.",
+                                "description": "Scope from discovery. Inferred from exact matchers "
+                                               "when omitted.",
                                 "enum": ["subject", "node", "cluster"],
                             },
                             "start": {

@@ -135,3 +135,72 @@ def test_prompt_contract_is_rendered_from_enforced_policy_values():
     assert f"at least {EVIDENCE_POLICY.likely_cause_min_facts}" in contract
     assert "same provider or different providers" in contract
     assert "incident title and target identity" in contract
+
+
+def test_alert_trigger_is_not_a_causal_mechanism():
+    context = IncidentContext("inc", "Ceph OSD High Latency")
+    observation = fact(
+        "Ceph OSD apply latency peaked at 382 ms.", EvidenceSource.PROMETHEUS,
+        'query_prometheus: ceph_osd_apply_latency_ms{ceph_daemon="osd.2"}',
+    )
+    proposed = Finding(
+        EvidenceType.HYPOTHESIS,
+        "Ceph OSD apply latency spike to 382 ms preceded and likely caused the high latency "
+        "alert condition.",
+        EvidenceSource.LLM, 0.55,
+    )
+
+    assert EVIDENCE_POLICY.validate(proposed, [observation], context) is None
+
+
+def test_scope_description_does_not_support_a_memory_cause():
+    context = IncidentContext("inc", "Proxmox Host High Memory")
+    observations = [
+        fact("Memory usage peaked at 94.48%.", EvidenceSource.PROMETHEUS,
+             "query_prometheus: memory_usage"),
+        fact("Memory usage peaked at 37 GiB. This was measured within the incident's cluster.",
+             EvidenceSource.PROMETHEUS, 'query_prometheus: memory_usage{cluster="storage"}'),
+    ]
+    proposed = Finding(
+        EvidenceType.LIKELY_CAUSE,
+        "Proxmox host memory usage reached critical levels due to sustained high memory "
+        "consumption across cluster nodes, triggering the high memory alert.",
+        EvidenceSource.LLM, 0.75,
+    )
+
+    assert EVIDENCE_POLICY.validate(proposed, observations, context) is None
+
+
+def test_derived_metric_cannot_reuse_an_operand_as_independent_support():
+    context = IncidentContext("inc", "Request latency")
+    observations = [
+        fact("Worker saturation reached 94%.", EvidenceSource.PROMETHEUS,
+             'query_prometheus: worker_busy{service="api"}'),
+        fact("Worker saturation reached 94%.", EvidenceSource.PROMETHEUS,
+             'query_prometheus: worker_busy{service="api"} / worker_total{service="api"} * 100'),
+    ]
+    proposed = Finding(
+        EvidenceType.LIKELY_CAUSE, "Worker saturation caused request latency.", EvidenceSource.LLM,
+        0.9,
+    )
+
+    validated = EVIDENCE_POLICY.validate(proposed, observations, context)
+    assert validated.type is EvidenceType.HYPOTHESIS
+    assert validated.supports_evidence == [0]
+
+
+def test_an_error_does_not_support_an_unobserved_effect():
+    context = IncidentContext("inc", "Kubernetes Node Pod Capacity High")
+    observations = [
+        fact("Kubelet active pods reached 18 with a limit of 20.", EvidenceSource.PROMETHEUS,
+             'query_prometheus: kubelet_active_pods{node="worker-a"}'),
+        fact("Kubelet DeleteContainer returned error: container not found.", EvidenceSource.LOKI,
+             'query_loki: {node="worker-a"}'),
+    ]
+    proposed = Finding(
+        EvidenceType.HYPOTHESIS,
+        "Node kubelet pod deletion failure caused pod capacity exhaustion.",
+        EvidenceSource.LLM, 0.55,
+    )
+
+    assert EVIDENCE_POLICY.validate(proposed, observations, context) is None

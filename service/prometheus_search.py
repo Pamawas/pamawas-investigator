@@ -7,22 +7,27 @@ from datetime import UTC, datetime
 
 from adapters import PrometheusError
 from models import IncidentContext
-from service.metric_semantics import metric_semantic_terms
 from service.provider_schema import exact_selector
 from service.telemetry_observations import incident_window
 
 _METRIC = re.compile(r"[A-Za-z_:][A-Za-z0-9_:]{0,159}")
 _WORD = re.compile(r"[a-z0-9]{2,}")
+_CONNECTIVES = frozenset({"an", "and", "for", "from", "in", "of", "on", "or", "the", "to", "with"})
 _CATALOG_LIMIT = 24
 _RESULT_LIMIT = 6
 
 
+def _keyword_hits(text: str, terms: set[str]) -> set[str]:
+    text = text.lower()
+    words = set(_WORD.findall(text))
+    return {term for term in terms if term in words or (len(term) > 2 and term in text)}
+
+
 def _score(name: str, descriptor: dict, text: str, terms: set[str]) -> tuple[int, int, int]:
-    words = set(metric_semantic_terms(f"{name} {descriptor.get('help', '')}"))
     return (
         int(text.lower() == name.lower()),
-        len(terms.intersection(words)),
-        sum(term in name.lower() for term in terms),
+        len(_keyword_hits(f"{name} {descriptor.get('help', '')}", terms)),
+        len(_keyword_hits(name, terms)),
     )
 
 
@@ -34,7 +39,11 @@ def _metric_pattern(text: str, terms: set[str], catalog: dict) -> str:
     ]
     ranked.sort(key=lambda item: (*(-score for score in item[0]), item[1]))
     names = [re.escape(name) for score, name in ranked[:_CATALOG_LIMIT] if any(score)]
-    return "(?i:" + "|".join([*names, *(f".*{word}.*" for word in sorted(terms))]) + ")"
+    patterns = [
+        f"(?:.*[_:])?{word}(?:[_:].*)?" if len(word) == 2 else f".*{word}.*"
+        for word in sorted(terms)
+    ]
+    return "(?i:" + "|".join([*names, *patterns]) + ")"
 
 
 def _matched_metrics(rows: list, selectors: list[dict[str, str]], pattern: str) -> dict:
@@ -57,7 +66,7 @@ async def search_prometheus_metrics(
     selectors = (context.prometheus_scopes or {}).get(scope)
     if not selectors:
         return {"status": "error", "reason": "prometheus_scope_unavailable", "scope": scope}
-    terms = set(metric_semantic_terms(text)) or set(_WORD.findall(text.lower()))
+    terms = set(_WORD.findall(text.lower())) - _CONNECTIVES
     if not terms:
         return {"status": "error", "reason": "metric_search_keywords_required", "scope": scope}
     terms = set(sorted(terms)[:8])
@@ -80,11 +89,13 @@ async def search_prometheus_metrics(
         return {**result, "status": "empty", "reason": "no_matching_metrics_in_scope"}
     for name in ranked[:_RESULT_LIMIT]:
         descriptor = catalog.get(name, {})
+        help_text = str(descriptor.get("help") or "")
         result["data"].append({
             "name": name, "promql": name + exact_selector(matches[name]),
             "type": str(descriptor.get("type") or "unknown")[:32],
             "unit": str(descriptor.get("unit") or "")[:32],
-            "help": str(descriptor.get("help") or "")[:140],
+            "help": help_text[:140],
+            "matched_keywords": sorted(_keyword_hits(f"{name} {help_text}", terms)),
         })
         if len(json.dumps(result)) > result_limit:
             result["data"].pop()

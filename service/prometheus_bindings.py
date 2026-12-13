@@ -160,7 +160,7 @@ async def _discover_scopes(adapter, context: IncidentContext) -> None:
     scopes = context.prometheus_scopes
     if subject := _subject_selectors(context, roles, available):
         scopes["subject"] = subject
-    if "subject" in scopes and "cluster" in roles and "cluster" in available:
+    if "cluster" in roles and "cluster" in available:
         scopes["cluster"] = [{"cluster": roles["cluster"].value}]
     start, end = incident_window(context, datetime.now(UTC))
     window = start.isoformat(), end.isoformat()

@@ -179,6 +179,16 @@ def _selectors(tokens: list[str], *, allow_bare: bool = False) -> list[_Selector
     return selectors
 
 
+def prometheus_metric_names(expression: str) -> frozenset[str]:
+    """Identify the source metrics used by a recorded query."""
+    try:
+        return frozenset(
+            selector.metric for selector in _selectors(_tokens(expression), allow_bare=True)
+        )
+    except ValueError:
+        return frozenset()
+
+
 def _counter_function_metrics(tokens: list[str]) -> Iterator[str]:
     """Find selectors inside counter function calls, including nested expressions."""
     depth = start = 0
@@ -394,22 +404,42 @@ def _admit_selector(
     return selector
 
 
+def _matches_scope(selectors: list[_Selector], alternatives: list[dict[str, str]]) -> bool:
+    return all(
+        any(all(selector.exact.get(key) == value for key, value in matchers.items())
+            for matchers in alternatives)
+        for selector in selectors
+    )
+
+
+def _infer_scope(selectors: list[_Selector], scopes: dict[str, list[dict[str, str]]]) -> str:
+    for name in ("subject", "node"):
+        if _matches_scope(selectors, scopes.get(name, [])):
+            return name
+    cluster = scopes.get("cluster", [])
+    if _matches_scope(selectors, cluster) and (
+        not (scopes.get("subject") or scopes.get("node"))
+        or all(selector.exact.keys() - {"__name__"} == matchers.keys()
+               for selector in selectors for matchers in cluster)
+    ):
+        return "cluster"
+    raise PrometheusAdmissionError("prometheus_selector_outside_incident_scope")
+
+
 def _admit_scoped_selectors(
-    selectors: list[_Selector], context: IncidentContext, scope: str,
-) -> tuple[_Selector, ...]:
+    selectors: list[_Selector], context: IncidentContext, scope: str | None,
+) -> tuple[tuple[_Selector, ...], str]:
     scopes = context.prometheus_scopes or {}
-    alternatives = scopes.get(scope) if isinstance(scope, str) else None
-    if not alternatives:
+    if not scopes or (scope is not None and (not isinstance(scope, str) or scope not in scopes)):
         raise PrometheusAdmissionError("prometheus_scope_unavailable")
-    for selector in selectors:
-        if not any(all(selector.exact.get(key) == value for key, value in matchers.items())
-                   for matchers in alternatives):
-            raise PrometheusAdmissionError("prometheus_selector_outside_incident_scope")
-    return tuple(replace(selector, discovered=True) for selector in selectors)
+    resolved = _infer_scope(selectors, scopes) if scope is None else scope
+    if not _matches_scope(selectors, scopes[resolved]):
+        raise PrometheusAdmissionError("prometheus_selector_outside_incident_scope")
+    return tuple(replace(selector, discovered=True) for selector in selectors), resolved
 
 
 def admit_prometheus_query(
-    expression: str, context: IncidentContext, scope: str = "subject",
+    expression: str, context: IncidentContext, scope: str | None = None,
 ) -> PrometheusAdmission:
     tokens = _tokens(expression)
     try:
@@ -427,12 +457,12 @@ def admit_prometheus_query(
         key: value for key, value in (ref.labels.items() if ref else ())
         if key not in _ALERT_METADATA and not key.startswith("__")
     }
-    scoped = context.prometheus_scopes is not None
-    admitted = (
-        _admit_scoped_selectors(selectors, context, scope) if scoped else
-        tuple(_admit_selector(selector, context, catalog, references, qualifiers)
-              for selector in selectors)
-    )
+    if context.prometheus_scopes is not None:
+        admitted, scope = _admit_scoped_selectors(selectors, context, scope)
+    else:
+        admitted = tuple(_admit_selector(selector, context, catalog, references, qualifiers)
+                         for selector in selectors)
+        scope = None
     if any(
         _is_gauge(prometheus_metric_descriptor(context, metric))
         for metric in _counter_function_metrics(tokens)
@@ -443,9 +473,10 @@ def admit_prometheus_query(
         qualifiers,
         any(token in _AGGREGATIONS and following in {"(", "by", "without"}
             for token, following in pairwise(tokens)),
-        scope=scope if scoped else None,
+        scope=scope,
         unregistered=tuple(
             selector for selector in admitted
-            if scoped and selector.metric not in catalog and selector.metric not in references
+            if scope is not None and selector.metric not in catalog
+            and selector.metric not in references
         ),
     )
