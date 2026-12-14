@@ -16,6 +16,7 @@ from service.prometheus_admission import (
     counter_function_uses_gauge,
     normalized_promql,
     prometheus_metric_descriptor,
+    scoped_metric_expression,
     source_prometheus_scope,
 )
 from service.provider_schema import exact_selector
@@ -69,18 +70,47 @@ def _prometheus_admission(
         if counter_function_uses_gauge(expression, metadata):
             raise PrometheusAdmissionError(COUNTER_FUNCTION_ON_GAUGE)
     except PrometheusAdmissionError as exc:
+        required = source_prometheus_scope(context) if context else {}
         result = {
             "status": "error",
             "reason": exc.reason,
-            "required_matchers": source_prometheus_scope(context) if context else {},
+            "required_matchers": required,
             "_admission_rejected": bool(context and context.telemetry_catalog_revision_id),
         }
         if context and context.prometheus_scopes is not None:
             result["available_scopes"] = sorted(context.prometheus_scopes)
         if exc.reason == COUNTER_FUNCTION_ON_GAUGE:
             result["error"] = "Query the gauge directly or use a function that accepts gauges."
+        elif required:
+            # A bare reason code cost the model turns: it re-issued selectors
+            # that were outside scope and then fell into a discovery loop. Tell
+            # it the exact matchers to add, and offer a scoped expression when
+            # one can be derived.
+            matchers = ", ".join(f'{key}="{value}"' for key, value in sorted(required.items()))
+            result["error"] = (
+                "Selector is outside the incident's scope. Add these exact matchers "
+                f"inside the braces: {matchers}. Then query a metric that exists for "
+                "the target (find_prometheus_metrics if you have not listed one yet)."
+            )
+            suggestion = _scoped_expression_suggestion(expression, context)
+            if suggestion:
+                result["suggested_promql"] = suggestion
         return result
     return admission
+
+
+def _scoped_expression_suggestion(expression: str, context: IncidentContext | None) -> str | None:
+    """Return a scope-correct expression for the first metric in `expression`."""
+    if context is None:
+        return None
+    for name in re.findall(r"(?<![a-zA-Z0-9_:])([a-zA-Z_:][a-zA-Z0-9_:]*)\s*\{", expression or ""):
+        descriptor = prometheus_metric_descriptor(context, name)
+        if not descriptor:
+            continue
+        suggested = scoped_metric_expression(name, descriptor, context)
+        if suggested:
+            return suggested
+    return None
 
 
 async def _verify_metric_names(adapter, admission: PrometheusAdmission, arguments: dict) -> dict:

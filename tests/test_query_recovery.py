@@ -385,7 +385,11 @@ def test_partial_evidence_always_has_actions_and_a_causal_verdict():
     )]
     completed = _ensure_causal_verdict_for_mode(findings, [], False)
     assert any(finding.type == EvidenceType.RECOMMENDATION for finding in completed)
-    assert any(finding.source_detail == "causal-verdict enforcement" for finding in completed)
+    assert any(
+        finding.source_detail.startswith("causal-verdict enforcement")
+        for finding in completed
+    )
+    assert any(finding.source_detail.endswith(":no_candidate") for finding in completed)
 
 
 def test_weak_model_run_recovers_queries_and_keeps_actions(investigator):

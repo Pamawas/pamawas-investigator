@@ -69,8 +69,10 @@ from service.context_snapshot import (
 from service.daily_summary import write_day_summary as _write_day_summary
 from service.evidence_policy import EVIDENCE_POLICY
 from service.evidence_summary import (
+    MetricKind,
     alert_observation,
     log_observations,
+    metric_kind,
     metric_observations,
     numeric_points,
 )
@@ -129,6 +131,13 @@ _LOGQL_MATCHER = re.compile(
     rf'\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*(=~|!~|=|!=)\s*({_LOGQL_STRING})\s*([,}}])'
 )
 _CAUSAL_FINDING_TYPES = (EvidenceType.LIKELY_CAUSE, EvidenceType.HYPOTHESIS)
+
+# Metric-discovery calls per run. A run that spent five of its twenty-two
+# calls re-searching the same family never reached a conclusion. The cap is
+# high enough for a legitimate multi-scope investigation (subject, node,
+# cluster) and low enough to stop the search loop.
+DISCOVERY_CALL_LIMIT = 4
+_DISCOVERY_TOOL_NAMES = frozenset({"find_prometheus_metrics"})
 _PROCESS_ONLY_UNKNOWN_PREFIXES = (
     "Investigation ended without a stated conclusion",
     "Investigation ended without a substantive conclusion",
@@ -1116,6 +1125,71 @@ def _logs_from_tool_calls(
     return entries
 
 
+# Fault lines are the ones that name a failure mechanism. A run that held
+# "walreceiver could not connect ... No route to host" among 55 log lines never
+# used it; surfacing the line is cheaper than expecting the model to recall it.
+_FAULT_LINE = re.compile(
+    r"(?i)\b(fatal|error|failed|failure|refused|no route to host|timed? out|timeout|"
+    r"denied|unreachable|reset by peer|stopped|crash(?:ed|loop))\b"
+)
+_SALIENT_LINE_CHARS = 180
+_SALIENT_PER_TURN = 3
+
+
+def _short_line(text: str) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= _SALIENT_LINE_CHARS else text[:_SALIENT_LINE_CHARS - 1] + "…"
+
+
+def _salient_notes_from_result(function_name: str, result: Any) -> list[str]:
+    """Distil the observations a model should not have to re-read from raw JSON."""
+    if not isinstance(result, dict) or result.get("_admission_rejected") is True:
+        return []
+    if function_name == "query_loki":
+        return _salient_log_notes(result)
+    if function_name == "query_prometheus":
+        return _salient_metric_notes(result)
+    return []
+
+
+def _salient_log_notes(result: dict) -> list[str]:
+    notes: list[str] = []
+    streams = (result.get("data") or {}).get("result") or []
+    for stream in streams:
+        points = stream.get("values") if isinstance(stream, dict) else None
+        for point in points or []:
+            if not isinstance(point, list) or len(point) < 2:
+                continue
+            line = str(point[1])
+            if _FAULT_LINE.search(line):
+                notes.append(_short_line(line))
+                if len(notes) >= _SALIENT_PER_TURN:
+                    return notes
+    return notes
+
+
+def _salient_metric_notes(result: dict) -> list[str]:
+    metadata = result.get("metric_metadata") or {}
+    kind = metric_kind(metadata.get("name") or "", metadata)
+    if kind not in (MetricKind.CODE, MetricKind.STATE):
+        return []
+    notes: list[str] = []
+    series_list = (result.get("data") or {}).get("result") or []
+    for series in series_list:
+        points = numeric_points(series)
+        if len(points) < 2:
+            continue
+        first, last = points[0][1], points[-1][1]
+        if first == last:
+            continue
+        labels = series.get("metric") or {}
+        name = labels.get("__name__") or metadata.get("name") or "metric"
+        notes.append(f"{name} changed from {first:g} to {last:g} during the window")
+        if len(notes) >= _SALIENT_PER_TURN:
+            break
+    return notes
+
+
 def _pod_timezone():
     """Return the pod-configured timezone, with a neutral UTC fallback."""
     timezone_name = os.getenv("TZ", "UTC")
@@ -1447,7 +1521,8 @@ def _fact_is_relevant_to_incident(finding: Finding, context: IncidentContext | N
 
 
 def _fallback_causal_finding(
-    findings: list[Finding], tool_calls: list[ToolResult], context: IncidentContext | None
+    findings: list[Finding], tool_calls: list[ToolResult], context: IncidentContext | None,
+    reason: str = "no_candidate",
 ) -> Finding:
     """Return honest uncertainty when no submitted finding names a mechanism.
 
@@ -1455,14 +1530,36 @@ def _fallback_causal_finding(
     heading already says that, so the content must not carry a second fixed
     sentence — a repeated "Available observations establish the symptom" reads
     as a finding and was printed on 65% of cards.
+
+    `reason` records why the harness had to supply the verdict, so a low cause
+    rate is diagnosable rather than just low: no candidate was submitted,
+    candidates were rejected by the evidence policy, or a provider failed.
     """
     return Finding(
         type=EvidenceType.UNKNOWN,
         content="Root cause unknown.",
         source=EvidenceSource.SYSTEM,
-        source_detail="causal-verdict enforcement",
+        source_detail=f"causal-verdict enforcement:{reason}",
         confidence=0.0,
     )
+
+
+def _causal_candidate_reason(
+    candidate: Finding, facts: list[Finding], context: IncidentContext | None
+) -> str:
+    """Explain one policy rejection in terms the model can act on."""
+    support = EVIDENCE_POLICY.support(candidate, facts, context)
+    if not support.fact_indexes:
+        return (
+            "no cited observation shares the mechanism or effect terms with this "
+            "hypothesis; quote the observed signal terms or submit UNKNOWN"
+        )
+    if candidate.type is EvidenceType.LIKELY_CAUSE:
+        return (
+            "the observation supports the mechanism but not enough for LIKELY_CAUSE; "
+            "submit it as a hypothesis"
+        )
+    return "the observation does not support the named mechanism"
 
 
 def _ensure_causal_verdict(
@@ -1480,6 +1577,17 @@ def _ensure_causal_verdict(
             for candidate in candidates
             if (result := EVIDENCE_POLICY.validate(candidate, facts, context)) is not None
         ]
+        if not validated:
+            # Silent rejection taught nobody anything: the model submitted a
+            # mechanism, the card showed UNKNOWN, and the reason lived only in
+            # this function. Log it with the candidate so the run explains
+            # itself.
+            for candidate in candidates:
+                logger.warning(
+                    "Causal candidate rejected by evidence policy (%s): %s",
+                    _causal_candidate_reason(candidate, facts, context),
+                    candidate.content[:200],
+                )
         selected = (
             max(
                 validated,
@@ -1489,13 +1597,15 @@ def _ensure_causal_verdict(
                 ),
             )
             if validated
-            else _fallback_causal_finding(findings, tool_calls, context)
+            else _fallback_causal_finding(
+                findings, tool_calls, context, reason="rejected_unsupported",
+            )
         )
     else:
         # Provider gaps do not decide the causal verdict. If no submitted
         # hypothesis names an evidence-backed mechanism, the harness records
         # one honest root-cause UNKNOWN from the complete fact set.
-        selected = _fallback_causal_finding(findings, tool_calls, context)
+        selected = _fallback_causal_finding(findings, tool_calls, context, reason="no_candidate")
 
     remaining = [
         finding for finding in findings
@@ -2953,6 +3063,16 @@ class PamawasInvestigator:
             "source=system for harness limits. Set source_detail to the exact executed query, "
             "tool call, or exact incident/event identifier. A catalog call cannot support a "
             "FACT. Never claim a source was not checked after its result is already present.\n\n"
+            "WORKED EXAMPLE (status code plus log line):\n"
+            "- Prometheus shows `mysql_slave_status_last_io_errno` change from 2003 to 0. "
+            "2003 means the replica could not connect to its source.\n"
+            "- Loki shows `streaming replication receiver \"walreceiver\" could not connect "
+            "... No route to host` at the same time.\n"
+            "- That supports one HYPOTHESIS: the replica I/O thread stopped because the "
+            "receiver could not reach its source (network reachability). Cite the observed "
+            "terms (`last io errno`, `walreceiver`, `could not connect`, `No route to host`) "
+            "in the hypothesis content. Do not submit the code and the log line as two "
+            "unrelated facts when they name one mechanism.\n\n"
             "SUBMISSION:\n"
             "- Use submit_findings; prose alone does not complete the investigation.\n"
             "- Submit after at least one relevant provider has returned usable data. If another "
@@ -3841,17 +3961,53 @@ class PamawasInvestigator:
         request_key_hash: str,
         state: InvestigationState,
         verification: bool = False,
-    ):
-        """Handle submit_findings tool call."""
+        messages: list[dict] | None = None,
+    ) -> bool:
+        """Handle a submit_findings call. Returns False when a correction is wanted."""
         logger.info("Investigation completed via submit_findings")
-        findings = [*findings, *state.findings]
-        findings = _finalize_findings(
-            findings, state.tool_calls, state.context, incident_id, verification
+        merged = [*findings, *state.findings]
+        finalized = _finalize_findings(
+            merged, state.tool_calls, state.context, incident_id, verification
         )
-        state.findings = findings
+
+        # A mechanism the policy rejected used to disappear into UNKNOWN with
+        # no explanation. Give the model one corrective turn, naming the
+        # rejection reason, so it can either cite the observed signal terms or
+        # state plainly that no mechanism is supported.
+        attempted = [f for f in findings if f.type in _CAUSAL_FINDING_TYPES]
+        accepted = any(f.type in _CAUSAL_FINDING_TYPES for f in finalized)
+        if (
+            attempted and not accepted and not verification
+            and state.corrective_turns < 1 and messages is not None
+        ):
+            facts = [f for f in merged if f.type is EvidenceType.FACT]
+            reasons = "; ".join(
+                _causal_candidate_reason(candidate, facts, state.context)
+                for candidate in attempted
+            )
+            state.corrective_turns += 1
+            logger.warning(
+                "No causal finding survived the evidence policy; requesting one correction: %s",
+                reasons,
+            )
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Your submission had no causal finding that the evidence policy "
+                        f"accepted: {reasons}. Call submit_findings again, either quoting the "
+                        "observed signal terms that connect a fact to the mechanism, or "
+                        "submitting an explicit unknown finding if no mechanism is supported."
+                    ),
+                }
+            )
+            return False
+
+        state.findings = finalized
         state.completed = True
 
         await self._persist_terminal_turn(incident_id, request_key_hash, state)
+        return True
 
     async def _close_verification_on_repeat_budget(
         self,
@@ -5015,6 +5171,127 @@ class PamawasInvestigator:
         )
         return state.findings
 
+    def _block_tool_call(
+        self,
+        tool_call,
+        function_name: str,
+        state: InvestigationState,
+        messages: list[dict],
+        plan: _TurnPlan,
+        deadline: float | None,
+        explore_deadline: float | None,
+        verification: bool,
+    ) -> _TurnCallOutcome | None:
+        """Apply the pre-execution gates; return an outcome when the call is blocked."""
+        if self._reject_wrong_forced_tool(tool_call, function_name, plan, messages):
+            return _TurnCallOutcome()
+        if function_name == "submit_findings" and self._reject_submission_without_required_data(
+            tool_call, state, messages, verification
+        ):
+            return _TurnCallOutcome()
+        if self._reserve_blocks_tool(function_name, deadline, explore_deadline):
+            logger.warning(
+                "Investigation is into its reserve; not starting further tool calls"
+            )
+            return _TurnCallOutcome(halt_turn=True)
+        return None
+
+    async def _cached_call_outcome(
+        self,
+        tool_call,
+        function_name: str,
+        function_args: dict,
+        state: InvestigationState,
+        messages: list[dict],
+        lookup_signature: str | None,
+        incident_id: str,
+        request_key_hash: str,
+        verification: bool,
+    ) -> _TurnCallOutcome | None:
+        """Serve a repeated call from cache; return None when it is fresh."""
+        if lookup_signature is None or not self._serve_repeated_call(
+            tool_call, function_name, function_args, state, messages,
+            signature=lookup_signature,
+        ):
+            return None
+        required_data_tool = _DISCOVERY_TO_DATA_TOOL.get(function_name)
+        if required_data_tool in _pending_data_tools(state, verification):
+            state.required_query_enforcement = True
+        findings = await self._close_repeated_verification(
+            incident_id,
+            request_key_hash,
+            state,
+            function_name,
+            lookup_signature,
+            verification,
+        )
+        return _TurnCallOutcome(terminal_findings=findings)
+
+    def _block_exhausted_discovery(
+        self,
+        tool_call,
+        function_name: str,
+        state: InvestigationState,
+        messages: list[dict],
+        verification: bool,
+    ) -> bool:
+        """Spend the discovery budget, and block further metrics once spent.
+
+        Returns True when the call must not execute, in which case the model
+        receives a tool error telling it to query data instead.
+        """
+        if verification or function_name not in _DISCOVERY_TOOL_NAMES:
+            return False
+        if state.discovery_calls < DISCOVERY_CALL_LIMIT:
+            state.discovery_calls += 1
+            return False
+        logger.warning(
+            "Discovery budget spent (%d calls); redirecting %s to a data query",
+            state.discovery_calls,
+            function_name,
+        )
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": json.dumps(
+                    {
+                        "status": "error",
+                        "reason": "discovery_budget_spent",
+                        "error": (
+                            "You have already listed candidate metrics. Do not search "
+                            "again. Use query_prometheus on a discovered metric, or "
+                            "query_loki for logs, then submit_findings."
+                        ),
+                    }
+                ),
+            }
+        )
+        return True
+
+    async def _finalize_submission(
+        self,
+        findings: list[Finding],
+        incident_id: str,
+        request_key_hash: str,
+        state: InvestigationState,
+        messages: list[dict],
+        verification: bool,
+    ) -> _TurnCallOutcome:
+        """Persist a submission, or keep the loop going for one correction."""
+        submitted = await self._handle_submit_findings(
+            findings,
+            incident_id,
+            request_key_hash,
+            state,
+            verification=verification,
+            messages=messages,
+        )
+        if not submitted:
+            return _TurnCallOutcome()
+        increment_findings_by_type(state.findings)
+        return _TurnCallOutcome(terminal_findings=state.findings)
+
     async def _process_turn_tool_call(
         self,
         tool_call,
@@ -5030,39 +5307,28 @@ class PamawasInvestigator:
         function_name, function_args = _resolve_tool_call(tool_call)
         if function_name == "submit_findings":
             state.submit_attempts += 1
-        if self._reject_wrong_forced_tool(
-            tool_call, function_name, plan, messages
-        ):
-            return _TurnCallOutcome()
-        if function_name == "submit_findings" and self._reject_submission_without_required_data(
-            tool_call, state, messages, verification
-        ):
-            return _TurnCallOutcome()
-        if self._reserve_blocks_tool(function_name, deadline, explore_deadline):
-            logger.warning(
-                "Investigation is into its reserve; not starting further tool calls"
-            )
-            return _TurnCallOutcome(halt_turn=True)
+        blocked = self._block_tool_call(
+            tool_call, function_name, state, messages, plan, deadline, explore_deadline,
+            verification,
+        )
+        if blocked is not None:
+            return blocked
 
         logger.info("Calling tool: %s with args: %s", function_name, function_args)
         lookup_signature = self._tool_cache_lookup(
             function_name, function_args, state, verification,
         )
-        if lookup_signature is not None and self._serve_repeated_call(
-            tool_call, function_name, function_args, state, messages, signature=lookup_signature,
+        cached = await self._cached_call_outcome(
+            tool_call, function_name, function_args, state, messages,
+            lookup_signature, incident_id, request_key_hash, verification,
+        )
+        if cached is not None:
+            return cached
+
+        if self._block_exhausted_discovery(
+            tool_call, function_name, state, messages, verification
         ):
-            required_data_tool = _DISCOVERY_TO_DATA_TOOL.get(function_name)
-            if required_data_tool in _pending_data_tools(state, verification):
-                state.required_query_enforcement = True
-            findings = await self._close_repeated_verification(
-                incident_id,
-                request_key_hash,
-                state,
-                function_name,
-                lookup_signature,
-                verification,
-            )
-            return _TurnCallOutcome(terminal_findings=findings)
+            return _TurnCallOutcome()
 
         tool_start = time.time()
         result, findings, is_final = await self._execute_tool(
@@ -5072,15 +5338,9 @@ class PamawasInvestigator:
             context=state.context,
         )
         if is_final:
-            await self._handle_submit_findings(
-                findings,
-                incident_id,
-                request_key_hash,
-                state,
-                verification=verification,
+            return await self._finalize_submission(
+                findings, incident_id, request_key_hash, state, messages, verification,
             )
-            increment_findings_by_type(state.findings)
-            return _TurnCallOutcome(terminal_findings=state.findings)
 
         signature = self._tool_result_signature(function_name, function_args, result)
         rendered = self._truncate_result(result)
@@ -5096,6 +5356,10 @@ class PamawasInvestigator:
             state,
             messages,
         )
+        for note in _salient_notes_from_result(function_name, result):
+            if note not in state.salient_seen:
+                state.salient_seen.add(note)
+                state.salient_notes.append(note)
         await self._recover_data_query(
             function_name,
             function_args,
@@ -5168,6 +5432,19 @@ class PamawasInvestigator:
             combined.forced_required_succeeded = (
                 combined.forced_required_succeeded
                 or outcome.forced_required_succeeded
+            )
+        if state.salient_notes:
+            notes = state.salient_notes[:6]
+            state.salient_notes.clear()
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Notable observations from the data just returned. Use these "
+                        "directly; do not query them again:\n"
+                        + "\n".join(f"- {note}" for note in notes)
+                    ),
+                }
             )
         return combined
 

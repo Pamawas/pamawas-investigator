@@ -326,6 +326,19 @@ class InvestigationState:
     submit_attempts: int = 0
     repeated_calls: int = 0
     repeated_queries: int = 0
+    # Discovery calls (metric/label search). The model spent a quarter of one
+    # run re-searching the same metric family; once the budget is spent it must
+    # query data, not search again.
+    discovery_calls: int = 0
+    # One corrective turn is allowed when the model submitted a causal finding
+    # that the evidence policy rejected, so the rejection can be explained back
+    # to it instead of silently becoming UNKNOWN.
+    corrective_turns: int = 0
+    # Distilled observations worth putting in front of the model on the next
+    # turn (the decisive log line, a status-code transition). Raw tool results
+    # already carry them, but a model that has made 20 calls does not re-read.
+    salient_notes: list[str] = field(default_factory=list)
+    salient_seen: set[str] = field(default_factory=set)
     # Legacy affected-target hint retained for request compatibility. It is not
     # mapped onto any Prometheus or Loki label without schema validation.
     service: str | None = None

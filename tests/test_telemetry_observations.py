@@ -444,3 +444,99 @@ def test_numeric_metric_suffix_is_not_part_of_the_caption():
     out = _observation(result, "node_load1")
     assert "Node peaked" in out, out
     assert "load1" not in out.lower(), out
+
+
+def test_error_codes_are_rendered_as_changes_not_peaks():
+    """An errno is a code: it has no peak and no unit.
+
+    The MySQL replica card read "last io errno peaked at 2,003 (unit unknown)".
+    Both the shape and the label were wrong; 2003 means "can't connect to
+    server", which is the finding.
+    """
+    result = {
+        "metric_metadata": {
+            "name": "mysql_global_status_last_io_errno", "type": "gauge", "unit": "",
+        },
+        "data": {"result": [{
+            "metric": {},
+            "values": [[1795400620, "2003"], [1795400680, "0"]],
+        }]},
+    }
+    out = _observation(result, "mysql_global_status_last_io_errno")
+    assert "peaked" not in out, out
+    assert "2003" in out, out
+    assert "can't connect to server" in out, out
+    assert "unit unknown" not in out, out
+
+
+def test_state_metrics_render_a_transition_not_a_peak():
+    result = {
+        "metric_metadata": {
+            "name": "node_systemd_unit_state", "type": "gauge", "unit": "",
+        },
+        "data": {"result": [{
+            "metric": {"name": "NetworkManager-wait-online.service"},
+            "values": [[1795400620, "1"], [1795400680, "0"]],
+        }]},
+    }
+    out = _observation(result, "node_systemd_unit_state")
+    assert "peaked" not in out, out
+    assert "changed from" in out, out
+    assert "unit unknown" not in out, out
+
+
+def test_histogram_buckets_and_counts_are_dimensionless():
+    """A bucket value is a count of observations, not seconds.
+
+    `traefik_..._seconds_bucket` was rendered as "peaked at 20,611 (unit
+    unknown)". The unit note was wrong and the base unit would have been worse.
+    """
+    result = {
+        "metric_metadata": {
+            "name": "traefik_service_request_duration_seconds_bucket",
+            "type": "histogram", "unit": "",
+        },
+        "data": {"result": [{
+            "metric": {},
+            "values": [[1795400620, "19000"], [1795400680, "20611"]],
+        }]},
+    }
+    out = _observation(result, "traefik_service_request_duration_seconds_bucket")
+    assert "unit unknown" not in out, out
+    assert "20,611" in out, out
+
+
+def test_mysql_status_families_are_dimensionless_counts():
+    result = {
+        "metric_metadata": {
+            "name": "mysql_global_status_connect_retry", "type": "gauge", "unit": "",
+        },
+        "data": {"result": [{
+            "metric": {},
+            "values": [[1795400620, "60"], [1795400680, "60"]],
+        }]},
+    }
+    out = _observation(result, "mysql_global_status_connect_retry")
+    assert "unit unknown" not in out, out
+    assert "peaked at 60" in out, out
+
+
+def test_metric_kind_distinguishes_histogram_components():
+    from service.evidence_summary import MetricKind, metric_kind
+
+    assert metric_kind(
+        "traefik_request_duration_seconds_bucket",
+        {"name": "traefik_request_duration_seconds_bucket", "type": "histogram"},
+    ) is MetricKind.COUNT
+    assert metric_kind(
+        "traefik_request_duration_seconds_sum",
+        {"name": "traefik_request_duration_seconds_sum", "type": "histogram"},
+    ) is MetricKind.MEASURE
+    assert metric_kind(
+        "mysql_global_status_last_io_errno",
+        {"name": "mysql_global_status_last_io_errno", "type": "gauge"},
+    ) is MetricKind.CODE
+    assert metric_kind(
+        "node_systemd_unit_state",
+        {"name": "node_systemd_unit_state", "type": "gauge"},
+    ) is MetricKind.STATE

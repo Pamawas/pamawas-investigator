@@ -2221,7 +2221,8 @@ def test_single_provider_fact_outranks_provider_gap_root_cause_unknown():
     ]
     assert len(causal_unknowns) == 1
     assert causal_unknowns[0].confidence == 0.0
-    assert causal_unknowns[0].source_detail == "causal-verdict enforcement"
+    assert causal_unknowns[0].source_detail.startswith("causal-verdict enforcement")
+    assert causal_unknowns[0].source_detail.endswith(":no_candidate")
     assert causal_unknowns[0].content.startswith("Root cause unknown.")
     assert "271 ms" not in causal_unknowns[0].content
     assert all("Root cause could not" not in finding.content for finding in completed)

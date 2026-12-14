@@ -5,6 +5,7 @@ import math
 import re
 from collections import Counter
 from datetime import UTC, datetime
+from enum import Enum
 from typing import Any
 
 from models import IncidentContext
@@ -354,9 +355,7 @@ def _metric_native_unit(name: str, descriptor: dict) -> str:
     if unit:
         return unit
     canonical_name = name.removesuffix("_total").lower()
-    for suffix, known_unit in (
-        ("_bytes", "bytes"), ("_seconds", "seconds"), ("_milliseconds", "ms"), ("_ms", "ms"),
-    ):
+    for suffix, known_unit in _UNIT_SUFFIXES:
         if canonical_name.endswith(suffix):
             return known_unit
     return ""
@@ -404,13 +403,106 @@ _NATIVE_UNITS = {
 }
 
 # Metric families whose name already ends in a unit word, so the generic
-# suffix check must not run twice.
+# suffix check must not run twice. Longer suffixes must come first.
 _UNIT_SUFFIXES = (
-    ("_bytes", "bytes"),
-    ("_seconds", "seconds"),
     ("_milliseconds", "ms"),
+    ("_microseconds", "µs"),
+    ("_nanoseconds", "ns"),
+    ("_seconds", "seconds"),
+    ("_bytes", "bytes"),
+    ("_celsius", "°C"),
+    ("_millisecond", "ms"),
+    ("_second", "seconds"),
+    ("_byte", "bytes"),
     ("_ms", "ms"),
+    ("_ratio", "ratio"),
 )
+
+
+class MetricKind(Enum):
+    """What a series' numbers mean, which decides how it is rendered.
+
+    A unit alone is not enough. "Mysql last io errno peaked at 2,003" is wrong
+    on two counts: an errno has no peak (it is a code), and it has no unit. The
+    kind selects the sentence shape: a measure peaks, a counter moves, a state
+    flips, a code changes value.
+    """
+
+    MEASURE = "measure"
+    COUNTER = "counter"
+    STATE = "state"
+    CODE = "code"
+    COUNT = "count"      # dimensionless count: histogram buckets, status counters
+    UNKNOWN = "unknown"
+
+
+# Families that report a state (0/1 or an enum), not a measurable quantity.
+_STATE_FAMILY = re.compile(
+    r"_(?:state|status|running|up|in|enabled|ready|healthy)$", re.IGNORECASE
+)
+# Families that report an error/exit code. A code has no peak and no unit.
+_CODE_FAMILY = re.compile(
+    r"_(?:errno|error_code|exit_code|last_errno)$", re.IGNORECASE
+)
+# Exporters that publish every status as a dimensionless gauge; naming them one
+# by one is a losing game, so the family prefix is the classification.
+_DIMENSIONLESS_PREFIXES = ("mysql_global_status_",)
+
+# Small, honest translation table for the codes we have actually seen. Anything
+# absent stays a bare number rather than an invented meaning.
+_ERRNO_MEANINGS = {
+    2002: "can't connect via socket",
+    2003: "can't connect to server",
+    2005: "unknown host",
+    2006: "server gone away",
+    2013: "lost connection during query",
+    1045: "access denied",
+    1032: "record not found",
+}
+
+
+def _histogram_component(name: str) -> str | None:
+    """Return the OpenMetrics histogram suffix a family carries, if any.
+
+    `_bucket` and `_count` are cumulative counts of observations, not values in
+    the family's base unit. Reporting a `..._seconds_bucket` as seconds is the
+    mistake this prevents.
+    """
+    for suffix in ("_created", "_bucket", "_count", "_sum"):
+        if name.endswith(suffix):
+            return suffix[1:]
+    return None
+
+
+def _declared_or_name_unit(name: str, descriptor: dict) -> str:
+    return _metric_native_unit(name, descriptor) or _name_units(name)
+
+
+def metric_kind(
+    expression: str, metadata: dict, catalog: dict | None = None
+) -> MetricKind:
+    """Classify what the series reports, so the renderer can shape the sentence."""
+    if is_raw_counter(expression, metadata):
+        return MetricKind.COUNTER
+
+    names = _METRIC_REFERENCE.findall(expression)
+    name = str(metadata.get("name") or (next(iter(set(names))) if len(set(names)) == 1 else ""))
+    component = _histogram_component(name) if name else None
+    if component in ("bucket", "count"):
+        return MetricKind.COUNT
+    if component == "created":
+        return MetricKind.CODE
+    if component == "sum":
+        return MetricKind.MEASURE
+    if _CODE_FAMILY.search(name):
+        return MetricKind.CODE
+    if _STATE_FAMILY.search(name):
+        return MetricKind.STATE
+    if name.startswith(_DIMENSIONLESS_PREFIXES):
+        return MetricKind.COUNT
+    if _declared_or_name_unit(name, metadata):
+        return MetricKind.MEASURE
+    return MetricKind.MEASURE if metric_unit(expression, metadata, catalog) else MetricKind.UNKNOWN
 
 
 def _name_units(name: str) -> str:
@@ -566,7 +658,8 @@ def _series_scope_score(
 
 
 def _series_observation(
-    name, points, unit, direct_up, format_timestamp, raw_counter=False
+    name, points, unit, direct_up, format_timestamp, raw_counter=False,
+    kind: MetricKind = MetricKind.MEASURE,
 ) -> str:
     latest_at, latest = points[-1]
     latest_time = short_time(latest_at, format_timestamp)
@@ -579,7 +672,7 @@ def _series_observation(
         )
         state = "healthy (up=1)" if latest else "failed (up=0)"
         return f"Prometheus scrape: {failed}. Latest sample was {state} at {latest_time}."
-    if raw_counter:
+    if raw_counter or kind is MetricKind.COUNTER:
         # A counter's peak is its lifetime total, not an incident measurement.
         # Report what actually moved during the window instead.
         change = counter_change(points)
@@ -594,8 +687,30 @@ def _series_observation(
             f"{name} was {human_number(latest, unit)} at {latest_time}; "
             f"the samples show no net increase to measure against."
         )
+    if kind is MetricKind.CODE:
+        # An error code has no peak: it is a value that changes. Stating the
+        # latest code (with its meaning when known) is the useful sentence.
+        first_at, first = points[0]
+        latest_text = _code_text(latest)
+        if first == latest:
+            return f"{name} was {latest_text} at {latest_time}."
+        return (
+            f"{name} changed from {_code_text(first)} to {latest_text} at {latest_time} "
+            f"(was {_code_text(first)} at {short_time(first_at, format_timestamp)})."
+        )
+    if kind is MetricKind.STATE:
+        first_at, first = points[0]
+        latest_text = human_number(latest, unit)
+        if first == latest:
+            return f"{name} was {latest_text} at {latest_time}."
+        return (
+            f"{name} changed from {human_number(first, unit)} to {latest_text} "
+            f"at {latest_time} (first sample {short_time(first_at, format_timestamp)})."
+        )
     peak_at, peak = max(points, key=lambda point: point[1])
-    unit_note = "" if unit else " (unit unknown)"
+    # A count or a unitless family is dimensionless by nature; only a family we
+    # genuinely cannot attribute is labelled "unit unknown".
+    unit_note = " (unit unknown)" if kind is MetricKind.UNKNOWN and not unit else ""
     peak_text = human_number(peak, unit)
     latest_text = human_number(latest, unit)
     if peak_at == latest_at or peak_text == latest_text:
@@ -609,6 +724,13 @@ def _series_observation(
         f"at {short_time(peak_at, format_timestamp)}; "
         f"the last queried value was {latest_text} at {latest_time}."
     )
+
+
+def _code_text(value: float) -> str:
+    """Render a status/error code, translating only codes we actually know."""
+    code = int(value) if float(value).is_integer() else value
+    meaning = _ERRNO_MEANINGS.get(code) if isinstance(code, int) else None
+    return f"{code} ({meaning})" if meaning else str(code)
 
 
 def _scoped_interval(result, context, query_bounds) -> tuple[float, float] | None:
@@ -690,17 +812,19 @@ def metric_observations(
         ]
         caption = f"{operands[0].capitalize()} as a share of {operands[1].lower()}"
     unit = metric_unit(expression, metadata, catalog)
+    kind = metric_kind(expression, metadata, catalog)
     direct_up = re.fullmatch(r"up\s*(?:\{[^{}]*\})?", expression.strip()) is not None
     raw_counter = is_raw_counter(expression, metadata)
     timeline = _scoped_interval(result, context, bounds)
     return " ".join(_render_series(
         candidates, _with_unit(caption, unit), varying, unit,
-        direct_up, raw_counter, timeline, format_timestamp,
+        direct_up, raw_counter, timeline, format_timestamp, kind,
     ))
 
 
 def _render_series(
     candidates, caption, varying, unit, direct_up, raw_counter, timeline, format_timestamp,
+    kind: MetricKind = MetricKind.MEASURE,
 ) -> list[str]:
     """Render at most MAX_SERIES_PER_QUERY distinct series, one sentence each."""
     observations: list[str] = []
@@ -717,7 +841,7 @@ def _render_series(
         dimension = ", ".join(f"{key}={labels[key]}" for key in varying[:2] if key in labels)
         name = f"{caption} ({dimension})" if dimension else caption
         rendered = _distinct_series_observation(
-            name, points, unit, direct_up, format_timestamp, raw_counter,
+            name, points, unit, direct_up, format_timestamp, raw_counter, kind,
         )
         if not rendered:
             continue
@@ -745,7 +869,8 @@ def _with_unit(name: str, unit: str) -> str:
 
 
 def _distinct_series_observation(
-    name, points, unit, direct_up, format_timestamp, raw_counter=False
+    name, points, unit, direct_up, format_timestamp, raw_counter=False,
+    kind: MetricKind = MetricKind.MEASURE,
 ) -> str:
     """Render one series, or an empty string when it adds nothing.
 
@@ -762,7 +887,9 @@ def _distinct_series_observation(
         # one, and a target that failed for a single retained sample is exactly
         # what the reader needs to see.
         return ""
-    return _series_observation(name, points, unit, direct_up, format_timestamp, raw_counter)
+    return _series_observation(
+        name, points, unit, direct_up, format_timestamp, raw_counter, kind,
+    )
 
 
 def is_flat_zero_series(points) -> bool:
