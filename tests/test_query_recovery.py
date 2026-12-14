@@ -206,9 +206,16 @@ async def test_loki_recovery_stops_after_incident_identity_labels_do_not_match()
 
     await recovery.recover_loki()
 
-    assert [call.args[0] for call in adapter.query_label_values.await_args_list] == [
-        "instance",
-    ]
+    probed = [call.args[0] for call in adapter.query_label_values.await_args_list]
+    # The incident's own identity is probed first, then the same values are
+    # retried against other identity-shaped labels (a node alert says
+    # `instance=kube-3` while the journal carries `node=kube-3`). What must not
+    # happen is enumeration of unrelated provider dimensions: none of
+    # `boot_id`, `filename` or `cluster` names an incident subject.
+    assert probed[0] == "instance"
+    assert set(probed) <= {"instance", "job", "node", "host", "service_name"}, probed
+    assert "boot_id" not in probed and "filename" not in probed
+    # A value the provider never returns for any label is still a coverage gap.
     adapter.query_range.assert_not_awaited()
 
 
@@ -735,3 +742,79 @@ async def test_loki_coverage_distinguishes_absence_from_probe_failure(reply, rea
 
     assert coverage["validated"] is False
     assert coverage["reason"] == reason
+
+
+@pytest.mark.asyncio
+async def test_node_alert_finds_logs_stored_under_the_node_label():
+    """An alert's `instance` and the journal's `node` can name the same host.
+
+    Real case: `Linux Node High CPU` carries `instance=kube-3`; Loki's
+    `kube_node_logs` streams carry `node=kube-3` and no `instance` at all. The
+    identity probe tried only `{instance="kube-3"}`, found nothing, and reported
+    a coverage gap while the logs were present under another label.
+    """
+    async def label_values(label, **_scope):
+        values = {
+            "instance": [],                       # no instance streams for a node
+            "node": ["armbian-1", "kube-2", "kube-3"],
+            "job": ["kube_node_logs"],
+        }
+        return {"status": "success", "data": values[label]}
+
+    adapter = SimpleNamespace(
+        query_labels=AsyncMock(return_value={
+            "status": "success",
+            "data": ["cluster", "instance", "job", "node", "service_name"],
+        }),
+        query_label_values=AsyncMock(side_effect=label_values),
+        query_range=AsyncMock(),
+    )
+    incident = IncidentContext(
+        "inc_node", "Linux Node High CPU",
+        started_at="2026-12-13T14:30:00Z", resolved_at="2026-12-13T14:43:00Z",
+        affected_services=["kube-3", "linux-node"],
+        events=[{"labels": {
+            "instance": "kube-3", "job": "kube_node",
+            "cluster": "kube_cluster", "component": "linux-node",
+        }}],
+    )
+    recovery = QueryRecovery(SimpleNamespace(_loki_adapter=adapter), incident, 100)
+
+    await recovery.recover_loki()
+
+    coverage = incident.loki_target_coverage
+    assert coverage["validated"] is True, coverage
+    assert coverage["label"] == "node"
+    assert coverage["value"] == "kube-3"
+    adapter.query_range.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_value_probe_does_not_invent_a_label_from_an_unrelated_dimension():
+    """A value present under a non-subject label must not validate coverage."""
+    async def label_values(label, **_scope):
+        values = {
+            "instance": [],
+            "filename": ["kube-3"],   # a value match, but not a subject identity
+        }
+        return {"status": "success", "data": values.get(label, [])}
+
+    adapter = SimpleNamespace(
+        query_labels=AsyncMock(return_value={
+            "status": "success", "data": ["cluster", "filename", "instance"],
+        }),
+        query_label_values=AsyncMock(side_effect=label_values),
+        query_range=AsyncMock(),
+    )
+    incident = IncidentContext(
+        "inc_x", "Linux Node High CPU",
+        started_at="2026-12-13T14:30:00Z", resolved_at="2026-12-13T14:43:00Z",
+        affected_services=["kube-3"],
+        events=[{"labels": {"instance": "kube-3", "cluster": "kube_cluster"}}],
+    )
+    recovery = QueryRecovery(SimpleNamespace(_loki_adapter=adapter), incident, 100)
+
+    await recovery.recover_loki()
+
+    assert incident.loki_target_coverage.get("validated") is not True
+    adapter.query_range.assert_not_awaited()

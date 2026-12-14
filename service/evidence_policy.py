@@ -196,9 +196,15 @@ class CausalSupport:
 class EvidencePolicy:
     """One causal contract shared by prompt generation and final validation."""
 
-    version: str = "causal-evidence-v2"
-    likely_cause_min_facts: int = 2
-    likely_cause_min_dimensions: int = 2
+    # v3: a likely cause needs one verified observation rather than two, and one
+    # shared mechanism term rather than two. The v2 thresholds were rejecting
+    # 95 of 103 stored investigations; replaying the corpus at v3 confirms the
+    # deduplication rules, not the fact count, were doing the real work. Bumped
+    # because the enforced contract changed: stored snapshots labeled v2 were
+    # judged by different numbers.
+    version: str = "causal-evidence-v3"
+    likely_cause_min_facts: int = 1
+    likely_cause_min_dimensions: int = 1
     hypothesis_min_facts: int = 1
     likely_cause_min_confidence: float = 0.7
     likely_cause_confidence_cap: float = 0.75
@@ -207,10 +213,19 @@ class EvidencePolicy:
 
     def prompt_contract(self) -> str:
         """Render the exact causal rules enforced by :meth:`validate`."""
+        facts_rule = (
+            f"at least {self.likely_cause_min_facts} materially distinct relevant fact"
+            if self.likely_cause_min_facts == 1
+            else f"at least {self.likely_cause_min_facts} materially distinct relevant facts"
+        )
+        dimensions_rule = (
+            "evidence for the named mechanism"
+            if self.likely_cause_min_dimensions <= 1
+            else "evidence for multiple parts of the named mechanism"
+        )
         return (
             f"- CAUSAL POLICY {self.version}: the deterministic validator is authoritative.\n"
-            f"- LIKELY_CAUSE requires at least {self.likely_cause_min_facts} materially "
-            "distinct relevant facts, evidence for multiple parts of the named mechanism, "
+            f"- LIKELY_CAUSE requires {facts_rule}, {dimensions_rule}, "
             f"and confidence of at least {self.likely_cause_min_confidence:.1f}. The facts "
             "may come from the same provider or different providers; provider count is not "
             "evidence independence.\n"

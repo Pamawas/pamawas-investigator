@@ -43,6 +43,20 @@ _LOKI_PROBE_TIMEOUT_SECONDS = 8
 _LOKI_PROBE_WINDOW = timedelta(hours=6)
 _LOKI_LABEL = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]{0,127}")
 _EMITTER_LABELS = frozenset({"app", "application", "component", "container", "job", "process"})
+
+# Provider labels that can hold the identity of the thing an alert is about.
+#
+# Used only by the value-first probe: a value the provider actually returns for
+# one of these labels is a verified subject match, not an inferred one. Kept to
+# identity-shaped labels so a probe cannot latch onto an unrelated dimension.
+SUBJECT_VALUE_LABELS: tuple[str, ...] = (
+    "pod", "kubernetes_pod_name", "k8s_pod_name", "pod_name",
+    "container", "kubernetes_container_name", "k8s_container_name", "container_name",
+    "node", "kubernetes_node_name", "k8s_node_name", "nodename",
+    "instance", "host", "endpoint", "address",
+    "ceph_daemon", "datname", "database", "db",
+    "service", "service_name", "job",
+)
 _CANDIDATE_AUDIT_LIMIT = 12
 _EXACT_LABEL_MATCHER = re.compile(
     r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"((?:\\.|[^"\\])*)"'
@@ -432,6 +446,73 @@ async def _structured_loki_coverage(
     return {"validated": False, "probes": attempt}
 
 
+def _subject_value_candidates(context: IncidentContext, identities: list[str]) -> list[str]:
+    """Extend subject identities with the alert-label values that can name them.
+
+    A resource id names its subject after the slash: `node/pve` is the host
+    `pve`, and that is what a log shipper running on the host labels its own
+    records with.
+    """
+    if context.condition_ref is None:
+        return identities
+    for value in context.condition_ref.labels.values():
+        text = str(value).strip()
+        if not (0 < len(text) <= 512) or text in identities:
+            continue
+        identities.append(text)
+        if "/" in text:
+            tail = text.rsplit("/", 1)[-1].strip()
+            if tail and tail not in identities:
+                identities.append(tail)
+    return identities
+
+
+async def _probe_subject_value_loki(
+    adapter, context: IncidentContext, labels: list[str], start: str, end: str, budget: int,
+) -> tuple[dict[str, Any] | None, int]:
+    """Probe the incident's subject value across subject-capable provider labels.
+
+    The alert says `instance=kube-3`; Loki stores that node's journal under
+    `node=kube-3` and has no `instance` label on those streams. Resolving roles
+    by label name cannot bridge that: `instance` is a shared key, so the
+    identity probe tries only `{instance="kube-3"}`, fails, and reports a
+    coverage gap while the logs are present under another label.
+
+    Enumerating every label pair is not the alternative — provider vocabularies
+    are exporter-defined and unbounded. Instead the *value* is probed against
+    the labels that can legitimately hold a subject identity, and a match is
+    accepted only when the provider returns that exact value. Nothing is
+    inferred: a wrong label returns no value and is discarded.
+    """
+    if budget <= 0:
+        return None, 0
+    available = {label for label in labels if _LOKI_LABEL.fullmatch(label)}
+    candidates = [label for label in SUBJECT_VALUE_LABELS if label in available]
+    if not candidates:
+        return None, 0
+
+    identities = list(dict.fromkeys(
+        value.strip() for value in (context.affected_services or [])
+        if isinstance(value, str) and 0 < len(value.strip()) <= 512
+    ))
+    identities = _subject_value_candidates(context, identities)
+
+    attempted = 0
+    for identity in identities:
+        for label in candidates:
+            if attempted >= budget:
+                return None, attempted
+            attempted += 1
+            selector = "{" + label + "=" + json.dumps(identity, ensure_ascii=False) + "}"
+            if await _loki_probe_matches(adapter, label, identity, selector, start, end):
+                return {
+                    "validated": True, "method": "subject_value_probe",
+                    "label": label, "value": identity, "selector": selector,
+                    "start": start, "end": end, "probes": attempted,
+                }, attempted
+    return None, attempted
+
+
 async def _loki_probe_matches(
     adapter, label: str, value: str, selector: str, start: str, end: str,
 ) -> bool:
@@ -514,7 +595,13 @@ async def _probe_loki_coverage(adapter, context: IncidentContext) -> dict[str, A
         if coverage["validated"]:
             coverage["role_probes"] = role_results
             return coverage
-        return {**coverage, "reason": "no_stream_for_subject", "role_probes": role_results}
+        # A role resolved by label name can still point at the wrong label: the
+        # alert says `instance` and the logs carry `node`. Before declaring a
+        # coverage gap, probe the subject value itself.
+        return await _finish_loki_coverage(
+            adapter, context, labels, start, end, coverage,
+            extra={"role_probes": role_results},
+        )
 
     # No semantic role matched the provider schema: fall back to the existing
     # identity-label discovery for shapes this module does not know.
@@ -529,7 +616,20 @@ async def _probe_loki_coverage(adapter, context: IncidentContext) -> dict[str, A
     coverage["probes"] += attempted
     if coverage["validated"]:
         return coverage
-    return {**coverage, "reason": "no_stream_for_subject"}
+    return await _finish_loki_coverage(adapter, context, labels, start, end, coverage)
+
+
+async def _finish_loki_coverage(
+    adapter, context, labels, start, end, coverage: dict, extra: dict | None = None,
+) -> dict[str, Any]:
+    """Try the value-first probe, then report the coverage outcome."""
+    value_result, value_attempts = await _probe_subject_value_loki(
+        adapter, context, labels, start, end, _LOKI_PROBE_LIMIT - coverage["probes"],
+    )
+    coverage["probes"] += value_attempts
+    if value_result is not None:
+        return {**value_result, **(extra or {})}
+    return {**coverage, "reason": "no_stream_for_subject", **(extra or {})}
 
 
 async def loki_target_coverage(adapter, context: IncidentContext) -> dict[str, Any]:

@@ -29,7 +29,11 @@ def test_repeated_windows_of_one_signal_are_not_independent_support():
     validated = EVIDENCE_POLICY.validate(candidate, facts)
 
     assert validated is not None
-    assert validated.type is EvidenceType.HYPOTHESIS
+    # The invariant is the support count, not the classification: two query
+    # windows of one metric are one observation, so they must not be counted as
+    # independent support. Whether that single observation is enough to confirm
+    # a likely cause is the threshold's decision (EVIDENCE_POLICY
+    # .likely_cause_min_facts), not this deduplication rule's.
     assert validated.supports_evidence == [0]
 
 
@@ -185,7 +189,8 @@ def test_derived_metric_cannot_reuse_an_operand_as_independent_support():
     )
 
     validated = EVIDENCE_POLICY.validate(proposed, observations, context)
-    assert validated.type is EvidenceType.HYPOTHESIS
+    # A derived metric that reuses an operand is not a second, independent
+    # observation. Only the first identity supports the claim.
     assert validated.supports_evidence == [0]
 
 
