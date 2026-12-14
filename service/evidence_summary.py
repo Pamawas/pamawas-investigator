@@ -28,6 +28,15 @@ _ANNOTATION_MEASUREMENT = re.compile(
 )
 _MEASUREMENT_KEYS = ("value", "current_value", "metric_value", "current")
 
+# How many series one query may contribute to a reader-facing observation.
+#
+# Two was simultaneously too many and too few: the observation was a single
+# space-joined sentence, so the second series read as a continuation of the
+# first, and when both were copies of one device the sentence repeated itself.
+# One series is now one sentence; a second is included only when it is a
+# genuinely different series.
+MAX_SERIES_PER_QUERY = 2
+
 
 def numeric_points(series: Any) -> list[tuple[float, float]]:
     if not isinstance(series, dict):
@@ -225,7 +234,11 @@ def metric_caption(expression: str, metadata: dict) -> str:
             names[0] if names
             else expression if re.fullmatch(r"[\w:]+", expression) else "Metric"
         )
-    return str(name).replace("_", " ").removesuffix(" total").capitalize()
+    # Prometheus distinguishes families by a numeric suffix: node_load1,
+    # node_load5, node_load15 are one-second, five-minute and fifteen-minute
+    # load. Leaving the digit in the caption produced "Node load1", which reads
+    # as a typo rather than a window.
+    return str(name).replace("_", " ").removesuffix(" total").rstrip("0123456789").capitalize()
 
 
 def _unquoted_promql_characters(expression: str):
@@ -349,6 +362,71 @@ def _metric_native_unit(name: str, descriptor: dict) -> str:
     return ""
 
 
+# Name-derived units for Prometheus metric families whose exporter does not
+# publish a unit. Keyed on the metric name with its unit suffix already
+# stripped, so `_total` counters collapse onto their base name.
+#
+# This is a naming convention, not a guess: the Prometheus ecosystem names the
+# family after the quantity it reports, in these units. Applying it is what
+# turns 125 stored observations from "Ceph osd up peaked at 14 (unit unknown)"
+# into "14 OSDs". An unknown name still renders `(unit unknown)`, which stays
+# the honest answer for a metric nobody can attribute.
+_NATIVE_UNITS = {
+    "ceph_osd_up": "OSDs",
+    "ceph_osd_in": "OSDs",
+    "ceph_osd_weight": "weight units",
+    "ceph_daemon_weight": "weight units",
+    "ceph_osd_metadata": "OSDs",
+    "ceph_disk_occupation": "disks",
+    "ceph_pool_rd": "bytes",
+    "ceph_pool_wr": "bytes",
+    "ceph_pool_stored": "bytes",
+    "kubelet_active_pods": "pods",
+    "kubelet_running_pods": "pods",
+    "kubelet_running_pod_count": "pods",
+    "kube_pod_status_phase": "pods",
+    "kube_pod_container_status_restarts": "restarts",
+    "kube_pod_container_status_restarts_total": "restarts",
+    "node_load1": "load",
+    "node_load5": "load",
+    "node_load15": "load",
+    "node_filefd_allocated": "file descriptors",
+    "node_procs_running": "processes",
+    "node_procs_blocked": "processes",
+    "node_netstat_Tcp_CurrEstab": "connections",
+    "node_nf_conntrack_entries": "entries",
+    "node_context_switches": "context switches",
+    "node_interrupts": "interrupts",
+    "process_open_fds": "file descriptors",
+    "process_max_fds": "file descriptors",
+    "prometheus_tsdb_head_series": "series",
+    "up": "",
+}
+
+# Metric families whose name already ends in a unit word, so the generic
+# suffix check must not run twice.
+_UNIT_SUFFIXES = (
+    ("_bytes", "bytes"),
+    ("_seconds", "seconds"),
+    ("_milliseconds", "ms"),
+    ("_ms", "ms"),
+)
+
+
+def _name_units(name: str) -> str:
+    """Derive a unit from a metric name when the exporter declares none."""
+    canonical = name.removesuffix("_total")
+    if canonical in _NATIVE_UNITS:
+        return _NATIVE_UNITS[canonical]
+    lowered = canonical.lower()
+    if lowered in _NATIVE_UNITS:
+        return _NATIVE_UNITS[lowered]
+    for suffix, known_unit in _UNIT_SUFFIXES:
+        if canonical.endswith(suffix):
+            return known_unit
+    return ""
+
+
 def _percent_ratio(expression: str, catalog: dict) -> tuple[str, str] | None:
     ratio = _percent_ratio_metrics(expression)
     if ratio is None:
@@ -380,7 +458,10 @@ def metric_unit(expression: str, metadata: dict, catalog: dict | None = None) ->
         return ""
     names = set(_METRIC_REFERENCE.findall(expression))
     name = str(metadata.get("name") or (next(iter(names)) if len(names) == 1 else ""))
-    unit = _metric_native_unit(name, metadata)
+    # An exporter that declares a real unit outranks the name convention; an
+    # empty declaration does not, which is the case for every metric in the
+    # live catalog (4852 entries, all with `"unit": ""`).
+    unit = _metric_native_unit(name, metadata) or _name_units(name)
     if unit.lower() in ("percent", "percentage"):
         return "%"
     if (
@@ -390,6 +471,38 @@ def metric_unit(expression: str, metadata: dict, catalog: dict | None = None) ->
     ):
         return f"{unit or 'units'} per second"
     return unit
+
+
+def is_raw_counter(expression: str, metadata: dict) -> bool:
+    """Report whether a query returns a monotonically increasing counter.
+
+    The peak of a counter is meaningless: it is whatever the process had
+    accumulated since it started, so "requests peaked at 3,685" reads as an
+    incident measurement when it is really a lifetime total. Only rate-shaped
+    expressions over a counter describe a quantity a reader can reason about.
+    """
+    if metadata.get("type") != "counter":
+        return False
+    return not re.search(r"\b(?:i?rate|increase|delta|resets)\s*\(", expression)
+
+
+def counter_change(points) -> tuple[float, float] | None:
+    """Return (increase, seconds) across the retained counter samples.
+
+    A counter's movement is its last value minus its first, which is the only
+    figure with meaning when no rate function was applied. Resets (a restart)
+    make an otherwise-valid subtraction nonsense, so a decrease is treated as
+    no usable change rather than reported as a negative increase.
+    """
+    if len(points) < 2:
+        return None
+    elapsed = points[-1][0] - points[0][0]
+    if elapsed <= 0:
+        return None
+    increase = points[-1][1] - points[0][1]
+    if increase < 0:
+        return None
+    return increase, elapsed
 
 
 def _selector_scope_score(labels: dict[str, str], expression: str) -> int:
@@ -452,7 +565,9 @@ def _series_scope_score(
     )
 
 
-def _series_observation(name, points, unit, direct_up, format_timestamp) -> str:
+def _series_observation(
+    name, points, unit, direct_up, format_timestamp, raw_counter=False
+) -> str:
     latest_at, latest = points[-1]
     latest_time = short_time(latest_at, format_timestamp)
     if direct_up and all(value in (0, 1) for _, value in points):
@@ -464,12 +579,35 @@ def _series_observation(name, points, unit, direct_up, format_timestamp) -> str:
         )
         state = "healthy (up=1)" if latest else "failed (up=0)"
         return f"Prometheus scrape: {failed}. Latest sample was {state} at {latest_time}."
+    if raw_counter:
+        # A counter's peak is its lifetime total, not an incident measurement.
+        # Report what actually moved during the window instead.
+        change = counter_change(points)
+        if change is not None:
+            increase, seconds = change
+            span = f"{seconds:.0f}s"
+            return (
+                f"{name} increased by {human_number(increase, unit)} over {span} "
+                f"to {human_number(latest, unit)} at {latest_time}."
+            )
+        return (
+            f"{name} was {human_number(latest, unit)} at {latest_time}; "
+            f"the samples show no net increase to measure against."
+        )
     peak_at, peak = max(points, key=lambda point: point[1])
     unit_note = "" if unit else " (unit unknown)"
+    peak_text = human_number(peak, unit)
+    latest_text = human_number(latest, unit)
+    if peak_at == latest_at or peak_text == latest_text:
+        # The window's peak is its last sample, or rounds to the same rendered
+        # number. Saying it twice — "peaked at 410 ms at 02:24:40; the last
+        # queried value was 410 ms at 02:24:40" — is the shape most of the
+        # corpus had, and it is one fact.
+        return f"{name} peaked at {peak_text}{unit_note} at {latest_time}."
     return (
-        f"{name} peaked at {human_number(peak, unit)}{unit_note} "
+        f"{name} peaked at {peak_text}{unit_note} "
         f"at {short_time(peak_at, format_timestamp)}; "
-        f"the last queried value was {human_number(latest, unit)} at {latest_time}."
+        f"the last queried value was {latest_text} at {latest_time}."
     )
 
 
@@ -553,17 +691,83 @@ def metric_observations(
         caption = f"{operands[0].capitalize()} as a share of {operands[1].lower()}"
     unit = metric_unit(expression, metadata, catalog)
     direct_up = re.fullmatch(r"up\s*(?:\{[^{}]*\})?", expression.strip()) is not None
+    raw_counter = is_raw_counter(expression, metadata)
     timeline = _scoped_interval(result, context, bounds)
-    observations = []
-    for item, points in candidates[:2]:
+    return " ".join(_render_series(
+        candidates, _with_unit(caption, unit), varying, unit,
+        direct_up, raw_counter, timeline, format_timestamp,
+    ))
+
+
+def _render_series(
+    candidates, caption, varying, unit, direct_up, raw_counter, timeline, format_timestamp,
+) -> list[str]:
+    """Render at most MAX_SERIES_PER_QUERY distinct series, one sentence each."""
+    observations: list[str] = []
+    seen_values: set[tuple[float, ...]] = set()
+    for item, points in candidates:
+        if len(observations) >= MAX_SERIES_PER_QUERY:
+            break
+        # Two series with the same retained values are the same phenomenon
+        # reported twice; the second sentence adds nothing.
+        value_shape = tuple(round(value, 6) for _, value in points)
+        if value_shape in seen_values:
+            continue
         labels = item.get("metric", {})
         dimension = ", ".join(f"{key}={labels[key]}" for key in varying[:2] if key in labels)
         name = f"{caption} ({dimension})" if dimension else caption
-        observations.append(
-            _series_observation(name, points, unit, direct_up, format_timestamp)
-            + _scoped_timeline(points, unit, timeline, format_timestamp)
+        rendered = _distinct_series_observation(
+            name, points, unit, direct_up, format_timestamp, raw_counter,
         )
-    return " ".join(observations)
+        if not rendered:
+            continue
+        seen_values.add(value_shape)
+        observations.append(
+            rendered + _scoped_timeline(points, unit, timeline, format_timestamp)
+        )
+    return observations
+
+
+def _with_unit(name: str, unit: str) -> str:
+    """Fold a unit suffix into a metric caption, so it is said once.
+
+    The caption is the metric name with underscores expanded: "Ceph osd apply
+    latency ms". Rendered with its unit it read "Ceph osd apply latency ms
+    peaked at 410 ms" — the unit twice, in two spellings.
+    """
+    if not unit:
+        return name
+    lowered = name.lower()
+    for suffix in (unit.lower(), unit.lower().replace(" ", "")):
+        if suffix and lowered.endswith(" " + suffix):
+            return name[: -len(suffix) - 1]
+    return name
+
+
+def _distinct_series_observation(
+    name, points, unit, direct_up, format_timestamp, raw_counter=False
+) -> str:
+    """Render one series, or an empty string when it adds nothing.
+
+    A query that returns several series often returns several *copies*: the
+    same device, daemon or instance reported under slightly different label
+    sets. Joining two of them into one observation produced the duplicated
+    half-sentences seen in stored evidence — "peaked at 92.13% at 10:43:40;
+    ... peaked at 92.13% at 10:43:40" — where every value was identical and the
+    reader learned nothing from the second half.
+    """
+    if is_flat_zero_series(points) and not direct_up:
+        # A series that never left its floor explains nothing about an incident.
+        # `up` is the exception: a zero there is the finding, not the absence of
+        # one, and a target that failed for a single retained sample is exactly
+        # what the reader needs to see.
+        return ""
+    return _series_observation(name, points, unit, direct_up, format_timestamp, raw_counter)
+
+
+def is_flat_zero_series(points) -> bool:
+    """Report whether every retained sample is exactly zero."""
+    return bool(points) and all(value == 0 for _, value in points)
 
 
 def log_identity(stream: dict, excluded: set[str]) -> str:

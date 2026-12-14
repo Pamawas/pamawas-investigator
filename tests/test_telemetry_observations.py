@@ -301,3 +301,146 @@ def test_checkpoint_budget_preserves_whole_sample_pairs():
         assert row["values"][0] == [_SAMPLE, "3.0"]
         assert row["values"][-1] == [_SAMPLE + 49, "3.0"]
 
+
+def _fmt(iso: str) -> str:
+    return iso.replace("T", " ")[:19]
+
+
+def _series(values):
+    return {"metric": {}, "values": [[1795400620, values[0]],
+                                     [1795400680, values[-1]]]}
+
+
+def _observation(result, expression):
+    return metric_observations(result, _fmt, expression, None)
+
+
+def test_metric_unit_resolves_name_derived_units_without_catalog_data():
+    """The live catalog declares `"unit": ""` for all 4852 metrics.
+
+    A unit the exporter never published still has a defensible answer when the
+    metric family name carries it. An unattributable name must keep reporting
+    `(unit unknown)` rather than inventing one.
+    """
+    from service.evidence_summary import metric_unit
+
+    name_units = {
+        "ceph_osd_up": "OSDs",
+        "ceph_osd_in": "OSDs",
+        "kubelet_active_pods": "pods",
+        "ceph_disk_occupation": "disks",
+        "node_memory_MemTotal_bytes": "bytes",
+        "custom_utilization_expression": "",
+    }
+    for name, want in name_units.items():
+        got = metric_unit(name, {"name": name, "type": "unknown", "unit": ""}, {})
+        assert got == want, (name, got, want)
+
+    # A declared unit still outranks the name convention.
+    declared = {"name": "ceph_osd_apply_latency_ms", "unit": "ms"}
+    assert metric_unit("ceph_osd_apply_latency_ms", declared, {}) == "ms"
+
+
+def test_duplicate_series_are_rendered_once():
+    """Two series with identical retained values are one phenomenon.
+
+    The stored corpus carried observations like "peaked at 92.13% at 10:43:40;
+    ... peaked at 92.13% at 10:43:40" where a query returned the same device
+    under two label sets.
+    """
+    points = [[1795400620, "0.9213"], [1795400680, "0.9212"]]
+    result = {
+        "metric_metadata": {"name": "node_memory_MemTotal_bytes", "type": "gauge"},
+        "data": {"result": [
+            {"metric": {"instance": "10.1.1.3"}, "values": points},
+            {"metric": {"instance": "10.1.1.4"}, "values": points},
+        ]},
+    }
+    out = _observation(result, "node_memory_MemTotal_bytes")
+    assert out.count("peaked at") == 1, out
+    assert out.count("10.1.1.3") + out.count("10.1.1.4") == 1, out
+
+
+def test_distinct_series_are_both_kept():
+    result = {
+        "metric_metadata": {"name": "ceph_osd_apply_latency_ms", "type": "gauge", "unit": "ms"},
+        "data": {"result": [
+            {"metric": {"ceph_daemon": "osd.0"},
+             "values": [[1795400620, "300"], [1795400680, "410"]]},
+            {"metric": {"ceph_daemon": "osd.2"},
+             "values": [[1795400620, "40"], [1795400680, "55"]]},
+        ]},
+    }
+    out = _observation(result, "ceph_osd_apply_latency_ms")
+    assert "osd.0" in out and "osd.2" in out, out
+    assert "410 ms" in out and "55 ms" in out, out
+
+
+def test_flat_zero_series_is_not_rendered_as_evidence():
+    name = "cloudflared_proxy_connect_streams_errors_total"
+    result = {
+        "metric_metadata": {"name": name, "type": "counter", "unit": ""},
+        "data": {"result": [{"metric": {}, "values": [[1795400620, "0"], [1795400680, "0"]]}]},
+    }
+    assert _observation(result, name) == ""
+
+
+def test_up_zero_is_still_evidence():
+    """`up=0` is the finding, not an absence of one, even when it never moves."""
+    result = {
+        "metric_metadata": {"name": "up", "type": "gauge", "unit": ""},
+        "data": {"result": [
+            {"metric": {"instance": "a:2000"}, "values": [[1795400620, "0"]]},
+        ]},
+    }
+    out = _observation(result, "up")
+    assert "failed" in out and "up=0" in out, out
+
+
+def test_raw_counter_reports_increase_not_lifetime_peak():
+    """A counter's peak is its lifetime total, not an incident measurement.
+
+    Stored evidence read "Cloudflared tunnel total requests peaked at 3,685",
+    which describes the process uptime rather than anything that happened.
+    """
+    name = "cloudflared_tunnel_requests_total"
+    result = {
+        "metric_metadata": {"name": name, "type": "counter", "unit": ""},
+        "data": {"result": [_series(["3600", "3685"])]},
+    }
+    out = _observation(result, name)
+    assert "increased by 85" in out, out
+    assert "peaked" not in out, out
+
+    # A rate over the same counter still reports a per-second quantity.
+    rate = _observation(result, f"rate({name}[5m])")
+    assert "peaked" in rate, rate
+
+
+def test_peak_equal_to_last_value_is_stated_once():
+    result = {
+        "metric_metadata": {"name": "ceph_osd_apply_latency_ms", "type": "gauge", "unit": "ms"},
+        "data": {"result": [_series(["300", "410"])]},
+    }
+    out = _observation(result, "ceph_osd_apply_latency_ms")
+    assert out.count("410") == 1, out
+
+
+def test_caption_does_not_repeat_the_unit():
+    result = {
+        "metric_metadata": {"name": "ceph_osd_apply_latency_ms", "type": "gauge", "unit": "ms"},
+        "data": {"result": [_series(["300", "410"])]},
+    }
+    out = _observation(result, "ceph_osd_apply_latency_ms")
+    assert "latency ms peaked at 410 ms" not in out, out
+    assert "latency peaked at 410 ms" in out, out
+
+
+def test_numeric_metric_suffix_is_not_part_of_the_caption():
+    result = {
+        "metric_metadata": {"name": "node_load1", "type": "gauge", "unit": ""},
+        "data": {"result": [_series(["2.1", "9.8"])]},
+    }
+    out = _observation(result, "node_load1")
+    assert "Node peaked" in out, out
+    assert "load1" not in out.lower(), out
