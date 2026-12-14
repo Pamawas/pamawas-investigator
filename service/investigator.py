@@ -1449,18 +1449,16 @@ def _fact_is_relevant_to_incident(finding: Finding, context: IncidentContext | N
 def _fallback_causal_finding(
     findings: list[Finding], tool_calls: list[ToolResult], context: IncidentContext | None
 ) -> Finding:
-    """Return honest uncertainty when no submitted finding names a mechanism."""
-    facts = [
-        finding for finding in findings
-        if _fact_is_relevant_to_incident(finding, context)
-    ]
-    reason = (
-        "Available observations establish the symptom. Evidence of the causal mechanism is missing."
-        if facts else "No direct observations identified a causal mechanism."
-    )
+    """Return honest uncertainty when no submitted finding names a mechanism.
+
+    The verdict is the plain statement that no cause was established. The card
+    heading already says that, so the content must not carry a second fixed
+    sentence — a repeated "Available observations establish the symptom" reads
+    as a finding and was printed on 65% of cards.
+    """
     return Finding(
         type=EvidenceType.UNKNOWN,
-        content=f"Root cause unknown. {reason}",
+        content="Root cause unknown.",
         source=EvidenceSource.SYSTEM,
         source_detail="causal-verdict enforcement",
         confidence=0.0,
@@ -5480,18 +5478,41 @@ class PamawasInvestigator:
                 replace_existing=True,
             )
 
-            # Mark run as completed
+            # A provider outage is a transient failure, not a finished
+            # investigation. Marking the run `completed` here discarded the
+            # retry budget: the retry scheduler only reclaims `failed_retryable`
+            # runs, so a model-outage run stayed permanently empty. Persist the
+            # observations it did gather, then schedule the re-run.
             policy = next(
                 (f.recommendation_policy for f in findings if f.recommendation_policy),
                 None,
             )
-            self.persistence.update_run_status(
-                run_id=run_id,
-                status="completed",
-                completed_at=datetime.now(UTC),
-                **({"recommendation_policy": policy} if policy else {}),
-                **({"safe_error_code": safe_error_code} if safe_error_code else {}),
-            )
+            if safe_error_code == "llm_provider_unavailable" and run_kind == "investigation":
+                retry_state = self.persistence.get_run_retry_state(run_id) or {}
+                attempts = int(retry_state.get("attempts", 0))
+                backoff = min(
+                    self.config.investigation_retry_backoff_seconds * (2 ** attempts),
+                    3600,
+                )
+                scheduled = self.persistence.schedule_investigation_retry(
+                    run_id,
+                    error=safe_error_code,
+                    next_retry_at=datetime.now(UTC) + timedelta(seconds=backoff),
+                )
+                logger.warning(
+                    "Investigation run %s hit a provider outage; retry scheduled=%s attempts=%s",
+                    run_id,
+                    scheduled,
+                    attempts,
+                )
+            else:
+                self.persistence.update_run_status(
+                    run_id=run_id,
+                    status="completed",
+                    completed_at=datetime.now(UTC),
+                    **({"recommendation_policy": policy} if policy else {}),
+                    **({"safe_error_code": safe_error_code} if safe_error_code else {}),
+                )
             if run_kind == "investigation":
                 record_investigation_quality(
                     alert_family(state.context if state else None), findings, tool_calls,

@@ -71,6 +71,9 @@ async def test_provider_failure_persists_available_observations(
     investigator.config.truncation_limit = 8192
     investigator.persistence = MagicMock()
     investigator.persistence.create_investigation_run.return_value = ("irun_replay", True)
+    investigator.persistence.get_run_retry_state.return_value = {
+        "status": "running", "attempts": 0, "max_attempts": 5,
+    }
 
     clients = [MagicMock(), MagicMock()]
     for client, status in zip(clients, (404, 503), strict=True):
@@ -94,10 +97,15 @@ async def test_provider_failure_persists_available_observations(
                for finding in findings) == bool(metric_name)
     assert any(finding.content == "Investigation limited. Model provider unavailable."
                for finding in findings)
-    assert investigator.persistence.update_run_status.call_args.kwargs["safe_error_code"] == (
-        "llm_provider_unavailable"
+    # A provider outage is transient: the run is re-scheduled, not completed.
+    investigator.persistence.schedule_investigation_retry.assert_called_once()
+    retry_kwargs = investigator.persistence.schedule_investigation_retry.call_args
+    assert retry_kwargs.kwargs["error"] == "llm_provider_unavailable"
+    assert retry_kwargs.kwargs["next_retry_at"] is not None
+    assert all(
+        call.kwargs.get("status") != "completed"
+        for call in investigator.persistence.update_run_status.call_args_list
     )
-    assert investigator.persistence.update_run_status.call_args.kwargs["status"] == "completed"
     for client in clients:
         client.chat.completions.create.assert_called_once()
 

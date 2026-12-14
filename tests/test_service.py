@@ -2146,7 +2146,10 @@ def test_log_count_alone_does_not_get_promoted_to_a_cause():
 
     assert completed[-1].type is EvidenceType.UNKNOWN
     assert completed[-1].confidence == 0.0
-    assert "causal mechanism" in completed[-1].content
+    # The card heading already states that no cause was established. The
+    # verdict must not append a second fixed sentence that reads like a
+    # finding.
+    assert completed[-1].content == "Root cause unknown."
 
 
 def test_single_provider_fact_outranks_provider_gap_root_cause_unknown():
