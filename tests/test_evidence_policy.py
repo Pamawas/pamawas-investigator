@@ -209,3 +209,23 @@ def test_an_error_does_not_support_an_unobserved_effect():
     )
 
     assert EVIDENCE_POLICY.validate(proposed, observations, context) is None
+
+
+def test_alert_restating_tautology_is_rejected():
+    context = IncidentContext(
+        "inc", "Proxmox Host High Memory", affected_services=["proxmox"],
+    )
+    observation = fact(
+        "Pve memory usage as a share of pve memory size (instance=10.1.1.2) "
+        "peaked at 91.82% at 06:44:00 WIB.",
+        EvidenceSource.PROMETHEUS,
+        "query_prometheus: pve_memory_usage",
+    )
+    for content in (
+        "Proxmox host memory usage reached 91.28% of total memory, triggering the "
+        "high memory alert.",
+        "Ceph OSD apply latency spike from 76 ms to 337 ms at 23:15:20 WIB caused "
+        "the high latency alert firing at 23:22:04 WIB.",
+    ):
+        proposed = Finding(EvidenceType.LIKELY_CAUSE, content, EvidenceSource.LLM, 0.9)
+        assert EVIDENCE_POLICY.validate(proposed, [observation], context) is None

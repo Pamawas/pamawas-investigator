@@ -112,6 +112,7 @@ _NON_DIRECT_OBSERVATION_SOURCES = frozenset(
 _REPORTING_TERMS = frozenset({
     "across", "alarm", "alert", "cluster", "firing", "measured", "node", "nodes",
     "notification", "scope", "sustained", "threshold", "triggering", "within",
+    "wib", "utc", "gmt", "timezone", "fired",
 })
 
 
@@ -134,15 +135,55 @@ def _meaningful_terms(text: str) -> set[str]:
     }
 
 
+# Short conceptual stems that name the same mechanism across paraphrases
+# ("utilization" / "usage", "exhaustion" / "exhausted", "memory pressure").
+# One canonical key per group replaces the raw term key so a model saying
+# "memory exhaustion due to high memory usage" matches a fact saying
+# "memory usage peaked at 93.8%". Stems are kept to unambiguous roots so
+# unrelated terms never collide.
+_CONCEPT_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("utiliz", "usage", "used", "consum", "consume", "exhaus", "exhaust", "pressure", "starved"),
+    ("reach", "reached", "increas", "increase", "rise", "risen", "grew"),
+    ("avail", "available", "free", "headroom", "remain", "remaining"),
+    ("satur", "saturation", "saturated", "contention", "pressure"),
+    ("spike", "spiked", "surge", "jump", "surged"),
+    ("delay", "delayed", "latency", "slow", "slowness"),
+    ("fail", "failed", "failure", "error", "errors", "unavailable"),
+    ("stop", "stopped", "halt", "terminated", "deactiv", "deactivated"),
+    ("drop", "dropped", "decreas", "decrease", "declined", "fall", "fell"),
+    ("boot", "booted", "reboot", "rebooted", "restart", "restarted"),
+    ("iowait", "io_wait", "wait", "waiting", "blocked"),
+)
+_CONCEPT_STEM: dict[str, str] = {
+    stem: group[0]
+    for group in _CONCEPT_GROUPS
+    for stem in group
+}
+
+
+def _concept_key(term_key: str) -> str:
+    for length in (len(term_key), 7, 6, 5):
+        if length <= 0:
+            continue
+        candidate = term_key[:length]
+        if candidate in _CONCEPT_STEM:
+            return _CONCEPT_STEM[candidate]
+    return term_key
+
+
+def _concept_terms(terms: set[str]) -> set[str]:
+    return {_concept_key(term) for term in terms}
+
+
 def _premise_terms(context: IncidentContext | None) -> set[str]:
     if context is None:
         return set()
-    terms = _meaningful_terms(context.title)
+    terms = _concept_terms(_meaningful_terms(context.title))
     terms.update(
         {
         term
         for target in context.affected_services or []
-        for term in _meaningful_terms(str(target))
+        for term in _concept_terms(_meaningful_terms(str(target)))
         }
     )
     return terms
@@ -158,9 +199,11 @@ _SUPPORT_CLAUSE = re.compile(
 )
 _CAUSE_FOLLOWS = re.compile(r"\b(?:caused by|due to|because of|resulted from|attributed to)\b")
 _EFFECT_FOLLOWS = re.compile(
-    r"(?<=\w)\s+(?:caused|triggered|led to|resulted in|increased|reduced|prevented)\b"
+    r"(?<=\w)[,\s]+(?:caused|triggered|led to|resulted in|increased|reduced|prevented|"
+    r"causing|triggering|leading to|resulting in)\b"
 )
 _ALERT_EFFECT = re.compile(r"\b(?:alert|alarm|notification)\b")
+_TIME_TERMS = frozenset({"wib", "utc", "gmt", "timezone"})
 
 
 def _causal_terms(content: str, premise: set[str]) -> tuple[set[str], set[str]]:
@@ -172,9 +215,17 @@ def _causal_terms(content: str, premise: set[str]) -> tuple[set[str], set[str]]:
         parts = _EFFECT_FOLLOWS.split(proposition, maxsplit=1)
         mechanism, effect = parts if len(parts) == 2 else (proposition, "")
     effect_terms = _meaningful_terms(effect)
-    if _ALERT_EFFECT.search(effect) and not (effect_terms - premise):
+    effect_concepts = _concept_terms(effect_terms)
+    if _ALERT_EFFECT.search(effect) and not (effect_concepts - premise):
         return set(), set()
-    return _meaningful_terms(mechanism) - effect_terms - premise, effect_terms - premise
+    # "X caused the high latency alert firing at 12:00" has an alert-only
+    # effect, but timezone/time tokens survive premise stripping; without
+    # this the alert guard never fires and the restatement is accepted.
+    if _ALERT_EFFECT.search(effect) and not (effect_concepts - premise - _TIME_TERMS):
+        return set(), set()
+    mechanism = _concept_terms(_meaningful_terms(mechanism)) - premise
+    effect = effect_concepts - premise
+    return mechanism - effect, effect
 
 
 def _prometheus_operands(identity: tuple[str, str]) -> frozenset[str]:
@@ -257,6 +308,8 @@ class EvidencePolicy:
         identities: set[tuple[str, str]] = set()
         metrics: set[str] = set()
         claim_terms = mechanism_terms | effect_terms
+        mechanism_concepts = mechanism_terms
+        effect_concepts = effect_terms
         observed_mechanism = False
         observed_effect = not effect_terms
         for index, fact in enumerate(facts):
@@ -269,7 +322,7 @@ class EvidencePolicy:
             if identity in identities:
                 continue
             observation = fact.content.partition(" This was measured ")[0]
-            observed = _meaningful_terms(observation)
+            observed = _concept_terms(_meaningful_terms(observation))
             shared = claim_terms.intersection(observed)
             operands = _prometheus_operands(identity)
             if not shared or metrics.intersection(operands):
@@ -278,8 +331,8 @@ class EvidencePolicy:
             metrics.update(operands)
             indexes.append(index)
             dimensions.update(shared)
-            observed_mechanism |= bool(mechanism_terms.intersection(observed))
-            observed_effect |= bool(effect_terms.intersection(observed))
+            observed_mechanism |= bool(mechanism_concepts.intersection(observed))
+            observed_effect |= bool(effect_concepts.intersection(observed))
         if not observed_mechanism or not observed_effect:
             return CausalSupport((), frozenset())
         return CausalSupport(tuple(indexes), frozenset(dimensions))

@@ -3132,3 +3132,44 @@ def test_transient_loki_probe_failure_does_not_waive_the_required_loki_query():
 
     assert _pending_data_tools(state, False) == ("query_prometheus", "query_loki")
     assert "query_loki" not in state.exhausted_data_tools
+
+
+def test_repeat_key_ignores_live_tail_drift_for_open_incident(investigator):
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    context = IncidentContext(
+        "inc_live", "Proxmox Host High Memory",
+        started_at=(now - timedelta(minutes=20)).isoformat(),
+        affected_services=["proxmox"],
+    )
+    first = {
+        "promql": 'pve_memory_usage{instance="10.1.1.2"}',
+        "start": (now - timedelta(minutes=15)).isoformat(),
+        "end": (now - timedelta(seconds=5)).isoformat(),
+    }
+    second = {
+        "promql": 'pve_memory_usage{instance="10.1.1.2"}',
+        "start": (now - timedelta(minutes=15)).isoformat(),
+        "end": (now - timedelta(seconds=40)).isoformat(),
+    }
+    same = investigator._repeat_signature("query_prometheus", first, context)
+    assert same == investigator._repeat_signature("query_prometheus", second, context)
+
+    shifted = {**second, "start": (now - timedelta(minutes=5)).isoformat()}
+    assert same != investigator._repeat_signature("query_prometheus", shifted, context)
+
+
+def test_repeat_signature_keeps_exact_window_for_resolved_incident(investigator):
+    context = IncidentContext(
+        "inc_done", "Proxmox Host High Memory",
+        started_at="2026-12-11T17:43:40Z",
+        resolved_at="2026-12-11T17:50:40Z",
+        affected_services=["proxmox"],
+    )
+    first = {
+        "promql": "up", "start": "2026-12-11T17:43:40Z", "end": "2026-12-11T17:50:40Z",
+    }
+    second = {**first, "end": "2026-12-11T17:49:40Z"}
+    assert (investigator._repeat_signature("query_prometheus", first, context)
+            != investigator._repeat_signature("query_prometheus", second, context))

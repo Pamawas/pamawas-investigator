@@ -185,3 +185,26 @@ def test_snapshot_requires_the_current_prompt_builder():
     )
     with pytest.raises(RuntimeError, match="context snapshot versions"):
         restore_context_snapshot(snapshot, context, PROMPT_VERSION)
+
+
+def test_structured_log_target_survives_when_subject_is_affected_service():
+    context = incident()
+    context.affected_services = ["media-tofa-adedf514321edddc8fb8@kubernetescrd"]
+    context.events[0]["labels"] = {"scope": "media-tofa-adedf514321edddc8fb8@kubernetescrd"}
+    context.events[0]["raw_payload"]["expression"] = (
+        'queue_depth{scope="media-tofa-adedf514321edddc8fb8@kubernetescrd"}'
+    )
+    context.loki_target_coverage = {
+        "validated": True,
+        "method": "structured_log_target",
+        "label": "container",
+        "value": "traefik",
+        "target_value": "media-tofa-adedf514321edddc8fb8@kubernetescrd",
+        "selector": '{container="traefik"} |= "media-tofa-adedf514321edddc8fb8@kubernetescrd"',
+        "start": "2026-11-28T22:55:00+00:00",
+        "end": "2026-11-29T00:05:00+00:00",
+        "probes": 1,
+    }
+    document = _snapshot(context)["context"]
+    assert document["loki_target_coverage"]["validated"] is True
+    assert document["loki_target_coverage"]["method"] == "structured_log_target"

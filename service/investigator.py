@@ -107,6 +107,7 @@ from service.recommendation_policy import PolicyObservation, select_recommendati
 from service.telemetry_observations import OBSERVATION_VERSION
 from service.telemetry_queries import (
     prometheus_query_key,
+    prometheus_repeat_key,
     query_loki_observations,
     query_prometheus_observations,
 )
@@ -2313,6 +2314,10 @@ class InvestigatorLLM:
         self.endpoints: list[tuple[str, str | None, str | None]] = []
         self.endpoint_labels: list[str] = []
         self.quarantined_endpoints: set[int] = set()
+        # Provider/model actually serving calls, updated on every successful
+        # response. Persisting config.llm_base_url recorded the unused OpenAI
+        # default on runs that were really served by the NVIDIA endpoint.
+        self.last_used: tuple[str, str] | None = None
         # Each endpoint gets its own OpenAI client. Endpoints without a
         # configured API key are skipped with a warning so the service can
         # still start when LLM credentials are missing (investigations will
@@ -2615,6 +2620,8 @@ class InvestigatorLLM:
                 budget_seconds=budget_seconds,
             )
             if message is not None:
+                provider = self.endpoints[idx][0] if idx < len(self.endpoints) else identity
+                self.last_used = (provider, model)
                 return message
             if err is not None:
                 last_error = err
@@ -2629,6 +2636,27 @@ class InvestigatorLLM:
 
 class PamawasInvestigator:
     """Main investigator orchestrator."""
+
+    def _active_model(self) -> tuple[str, str]:
+        """Provider and model actually serving this investigator's calls."""
+        used = getattr(self.llm, "last_used", None)
+        if used is not None:
+            return used
+        endpoints = getattr(self.llm, "endpoints", None)
+        models = getattr(self.llm, "models", None)
+        if endpoints and models:
+            return endpoints[0][0], models[0]
+        return self.config.llm_base_url, self.config.llm_model
+
+    def active_model_identity(self) -> tuple[str, str]:
+        """Public accessor used by main.py when creating run rows."""
+        return self._active_model()
+
+    def _active_provider(self) -> str:
+        return self._active_model()[0]
+
+    def _active_model_name(self) -> str:
+        return self._active_model()[1]
 
     # How many turns in a row may produce prose without a tool call before the
     # loop stops asking the model to continue. A model that replies with text
@@ -3253,7 +3281,9 @@ class PamawasInvestigator:
         state.turn_count = min(prior_turns, state.max_tool_calls)
         self._restore_quality_activity(state, checkpoint.get("quality_activity"))
         for call in public_tools:
-            signature = self._tool_result_signature(call.tool_name, call.arguments, call.result)
+            signature = self._tool_result_signature(
+                call.tool_name, call.arguments, call.result, state.context,
+            )
             state.seen_calls[signature] = self._truncate_result(call.result)
             state.seen_call_counts.setdefault(signature, 0)
 
@@ -3728,6 +3758,29 @@ class PamawasInvestigator:
             rendered = str(function_args)
         return f"{function_name}:{rendered}"
 
+    def _repeat_signature(
+        self,
+        function_name: str,
+        function_args: dict,
+        context: IncidentContext | None = None,
+    ) -> str:
+        """Identity used as the seen_calls cache key.
+
+        For Prometheus the live tail of an open incident drifts with wall clock,
+        so the exact-window key changes on every turn and the repeat cache
+        never fires. `prometheus_repeat_key` collapses that drift while still
+        telling differently-scoped windows apart.
+        """
+        if function_name == "query_prometheus" and isinstance(function_args, dict):
+            if key := prometheus_repeat_key(function_args, context):
+                expression, start, end, scope = key
+                rendered = json.dumps(
+                    {"promql": expression, "start": start, "end": end, "scope": scope},
+                    sort_keys=True, default=str,
+                )
+                return f"{function_name}:{rendered}"
+        return self._call_signature(function_name, function_args, context=context)
+
     @staticmethod
     def _prometheus_rejection_signature(arguments: dict) -> str | None:
         expression = arguments.get("promql")
@@ -3738,7 +3791,13 @@ class PamawasInvestigator:
             return f"query_prometheus_rejection:{scope}:{normalized_promql(expression)}"
         return None
 
-    def _tool_result_signature(self, name: str, arguments: dict, result: Any) -> str:
+    def _tool_result_signature(
+        self,
+        name: str,
+        arguments: dict,
+        result: Any,
+        context: IncidentContext | None = None,
+    ) -> str:
         """Reuse a policy rejection across windows in the same pinned context."""
         if (
             name == "query_prometheus" and isinstance(result, dict)
@@ -3746,7 +3805,7 @@ class PamawasInvestigator:
             and (signature := self._prometheus_rejection_signature(arguments)) is not None
         ):
             return signature
-        return self._call_signature(name, arguments)
+        return self._repeat_signature(name, arguments, context)
 
     def _tool_cache_lookup(
         self,
@@ -3761,9 +3820,7 @@ class PamawasInvestigator:
             rejected = self._prometheus_rejection_signature(arguments)
             if rejected is not None and rejected in state.seen_calls:
                 return rejected
-            return self._call_signature(
-                function_name, arguments, context=state.context, now=datetime.now(UTC),
-            )
+            return self._repeat_signature(function_name, arguments, state.context)
         return self._call_signature(function_name, arguments)
 
     def _serve_repeated_call(
@@ -4060,8 +4117,8 @@ class PamawasInvestigator:
             request_key_hash=request_key_hash,
             findings=state.findings,
             tool_calls=state.tool_calls,
-            model_provider=self.config.llm_base_url,
-            model_name=self.config.llm_model,
+            model_provider=self._active_provider(),
+            model_name=self._active_model_name(),
             prompt_version=PROMPT_VERSION,
             tool_contract=1,
             max_tool_calls=state.max_tool_calls,
@@ -4163,8 +4220,8 @@ class PamawasInvestigator:
             state.run_id, _ = self.persistence.create_investigation_run(
                 incident_id=incident_id,
                 request_key_hash=request_key_hash,
-                model_provider=self.config.llm_base_url,
-                model_name=self.config.llm_model,
+                model_provider=self._active_provider(),
+                model_name=self._active_model_name(),
                 prompt_version=PROMPT_VERSION,
                 tool_contract=1,
                 max_tool_calls=state.max_tool_calls,
@@ -4215,8 +4272,8 @@ class PamawasInvestigator:
                 request_key_hash=request_key_hash,
                 findings=findings,
                 tool_calls=[],
-                model_provider=self.config.llm_base_url,
-                model_name=self.config.llm_model,
+                model_provider=self._active_provider(),
+                model_name=self._active_model_name(),
                 prompt_version=PROMPT_VERSION,
                 tool_contract=1,
                 max_tool_calls=self.config.verify_max_tool_calls,
@@ -4248,8 +4305,8 @@ class PamawasInvestigator:
             request_key_hash=request_key_hash,
             findings=findings,
             tool_calls=[],
-            model_provider=self.config.llm_base_url,
-            model_name=self.config.llm_model,
+            model_provider=self._active_provider(),
+            model_name=self._active_model_name(),
             prompt_version=PROMPT_VERSION,
             tool_contract=1,
             max_tool_calls=self.config.verify_max_tool_calls,
@@ -4280,8 +4337,8 @@ class PamawasInvestigator:
             request_key_hash=request_key_hash,
             findings=findings,
             tool_calls=[],
-            model_provider=self.config.llm_base_url,
-            model_name=self.config.llm_model,
+            model_provider=self._active_provider(),
+            model_name=self._active_model_name(),
             prompt_version=PROMPT_VERSION,
             tool_contract=1,
             max_tool_calls=self.config.max_tool_calls,
@@ -4875,7 +4932,9 @@ class PamawasInvestigator:
         if call.result.get("reason") == "no_validated_target_streams":
             rejected_evidence.labels("loki", "result_outside_validated_target").inc()
         state.tool_call_count += 1
-        signature = self._tool_result_signature(call.tool_name, call.arguments, call.result)
+        signature = self._tool_result_signature(
+            call.tool_name, call.arguments, call.result, state.context,
+        )
         state.seen_calls[signature] = self._truncate_result(call.result)
         logger.info("Harness recovery tool %s with args %s", call.tool_name, call.arguments)
 
@@ -4949,7 +5008,9 @@ class PamawasInvestigator:
             logger.warning("Bounded %s query recovery ended: %s", name, exc)
         if recovery.counter_metric:
             result["counter_only"] = True
-            state.seen_calls[self._call_signature(name, arguments)] = self._truncate_result(result)
+            state.seen_calls[
+                self._repeat_signature(name, arguments, state.context)
+            ] = self._truncate_result(result)
         for call in recovery.calls:
             self._record_recovery_call(call, state)
         if recovery.calls:
@@ -5342,7 +5403,9 @@ class PamawasInvestigator:
                 findings, incident_id, request_key_hash, state, messages, verification,
             )
 
-        signature = self._tool_result_signature(function_name, function_args, result)
+        signature = self._tool_result_signature(
+            function_name, function_args, result, state.context,
+        )
         rendered = self._truncate_result(result)
         state.seen_calls[signature] = rendered
         if function_name != "query_prometheus" and lookup_signature is not None:
@@ -5388,8 +5451,8 @@ class PamawasInvestigator:
             request_key_hash=request_key_hash,
             findings=state.findings,
             tool_calls=state.tool_calls,
-            model_provider=self.config.llm_base_url,
-            model_name=self.config.llm_model,
+            model_provider=self._active_provider(),
+            model_name=self._active_model_name(),
             prompt_version=PROMPT_VERSION,
             tool_contract=1,
             max_tool_calls=state.max_tool_calls,
@@ -5461,8 +5524,8 @@ class PamawasInvestigator:
             request_key_hash=request_key_hash,
             findings=state.findings,
             tool_calls=state.tool_calls,
-            model_provider=self.config.llm_base_url,
-            model_name=self.config.llm_model,
+            model_provider=self._active_provider(),
+            model_name=self._active_model_name(),
             prompt_version=PROMPT_VERSION,
             tool_contract=1,
             max_tool_calls=state.max_tool_calls,

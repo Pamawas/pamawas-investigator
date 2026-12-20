@@ -4,7 +4,7 @@ import asyncio
 import json
 import math
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from adapters import PrometheusError
 from models import IncidentContext
@@ -56,6 +56,38 @@ def prometheus_query_key(
     except (KeyError, ValueError):
         return None
     return normalized_promql(expression), start, end, scope
+
+
+def prometheus_repeat_key(
+    arguments: dict,
+    context: IncidentContext | None = None,
+) -> tuple[str, str, str, str | None] | None:
+    """Window-drift-insensitive identity for repeat detection.
+
+    On an open incident the effective end of a query advances with wall clock,
+    so a model re-issuing the same PromQL next turn sends a slightly later
+    `end`. The exact-window key then never matches `seen_calls` and the repeat
+    cache is bypassed — one production run issued 48 bare re-queries of two
+    expressions this way. Requests whose start is at the incident floor and
+    whose end is at the incident ceiling are the same question regardless of
+    which second `now` had advanced to; a genuinely different window still
+    yields a different key.
+    """
+    key = prometheus_query_key(arguments, context, now=datetime.now(UTC))
+    if key is None:
+        key = prometheus_query_key(arguments)
+    if key is None:
+        return None
+    expression, start, end, scope = key
+    if context is None or not context.started_at or context.resolved_at is not None:
+        return key
+    try:
+        requested_end = parse_time(arguments.get("end"))
+    except (KeyError, ValueError, AttributeError):
+        return key
+    if requested_end >= datetime.now(UTC) - timedelta(seconds=120):
+        end = "live"
+    return expression, start, end, scope
 
 
 def _prometheus_admission(
