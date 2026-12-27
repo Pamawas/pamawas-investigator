@@ -208,3 +208,21 @@ def test_structured_log_target_survives_when_subject_is_affected_service():
     document = _snapshot(context)["context"]
     assert document["loki_target_coverage"]["validated"] is True
     assert document["loki_target_coverage"]["method"] == "structured_log_target"
+
+
+def test_role_validated_loki_target_survives_when_value_differs_from_affected_service():
+    context = incident()
+    context.affected_services = ["ceph"]
+    context.loki_target_coverage = {
+        "validated": True,
+        "method": "role_subject",
+        "label": "ceph_daemon",
+        "value": "osd.1",
+        "selector": '{ceph_daemon="osd.1",cluster="ceph_cluster"}',
+        "start": "2026-11-28T22:55:00+00:00",
+        "end": "2026-11-29T00:05:00+00:00",
+        "probes": 1,
+    }
+    document = _snapshot(context)["context"]
+    assert document["loki_target_coverage"]["validated"] is True
+    assert document["loki_target_coverage"]["value"] == "osd.1"

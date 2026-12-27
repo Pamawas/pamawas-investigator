@@ -60,12 +60,23 @@ def build_context_snapshot(
         "validated": False, "reason": "provider_label_catalog_unavailable",
     }
     targets = typed["incident"]["affected_services"]
+    original_targets = {
+        value.strip() for value in (context.affected_services or [])
+        if isinstance(value, str) and value.strip()
+    }
     # A structured-log target matches the emitter value (`value`, e.g. the
     # container) while the incident subject is `target_value` (e.g. the
     # Traefik service). Comparing the emitter against affected_services
     # discarded every validated Traefik Loki target; prefer the subject value.
+    # Only a value that was an affected service and got dropped by prompt
+    # truncation is a real context-limit omission; role-validated targets
+    # (`ceph_daemon=osd.1`, host `pve`) are never listed as services.
     subject_value = coverage.get("target_value") or coverage.get("value")
-    if coverage.get("validated") and subject_value not in targets:
+    if (
+        coverage.get("validated")
+        and subject_value in original_targets
+        and subject_value not in targets
+    ):
         coverage = {"validated": False, "reason": "validated_target_omitted_by_context_limits"}
     catalog, decisions = catalog_prompt(replace(context, loki_target_coverage=coverage), rendered)
     reference = context.condition_ref

@@ -19,6 +19,8 @@ from service.prometheus_admission import (
     source_prometheus_scope,
 )
 from service.provider_schema import (
+    ROLE_ALIASES,
+    SUBJECT_ROLES,
     alert_labels_from_context,
     resolve_roles,
     selector_for,
@@ -43,6 +45,12 @@ _LOKI_PROBE_TIMEOUT_SECONDS = 8
 _LOKI_PROBE_WINDOW = timedelta(hours=6)
 _LOKI_LABEL = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]{0,127}")
 _EMITTER_LABELS = frozenset({"app", "application", "component", "container", "job", "process"})
+_SUBJECT_LABEL_KEYS = frozenset(
+    alias
+    for role, aliases in ROLE_ALIASES.items()
+    if role in SUBJECT_ROLES
+    for alias in aliases
+)
 
 # Provider labels that can hold the identity of the thing an alert is about.
 #
@@ -451,20 +459,32 @@ def _subject_value_candidates(context: IncidentContext, identities: list[str]) -
 
     A resource id names its subject after the slash: `node/pve` is the host
     `pve`, and that is what a log shipper running on the host labels its own
-    records with.
+    records with. Subject-role label values (and resource-id tails) come first,
+    ahead of affected services and unrelated alert metadata, so a bounded probe
+    budget reaches the specific subject identity before it runs out.
     """
     if context.condition_ref is None:
         return identities
-    for value in context.condition_ref.labels.values():
-        text = str(value).strip()
-        if not (0 < len(text) <= 512) or text in identities:
+    prioritized: list[str] = []
+    deferred: list[str] = []
+    for key, raw in context.condition_ref.labels.items():
+        text = str(raw).strip()
+        if not (0 < len(text) <= 512):
             continue
-        identities.append(text)
-        if "/" in text:
-            tail = text.rsplit("/", 1)[-1].strip()
-            if tail and tail not in identities:
-                identities.append(tail)
-    return identities
+        if str(key) in _SUBJECT_LABEL_KEYS:
+            if "/" in text:
+                tail = text.rsplit("/", 1)[-1].strip()
+                if tail:
+                    prioritized.append(tail)
+            prioritized.append(text)
+        else:
+            deferred.append(text)
+
+    candidates: list[str] = []
+    for value in (*prioritized, *identities, *deferred):
+        if value and value not in candidates:
+            candidates.append(value)
+    return candidates
 
 
 async def _probe_subject_value_loki(

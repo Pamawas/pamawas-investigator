@@ -822,3 +822,46 @@ async def test_value_probe_does_not_invent_a_label_from_an_unrelated_dimension()
 
     assert incident.loki_target_coverage.get("validated") is not True
     adapter.query_range.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_proxmox_resource_id_tail_is_probed_before_affected_service_budget_runs_out():
+    """Proxmox alert `id=node/pve` names the host `pve`, not the service `proxmox`."""
+    async def label_values(label, **kwargs):
+        if kwargs.get("selector") == '{host="pve"}':
+            return {"status": "success", "data": ["pve"]}
+        return {"status": "success", "data": []}
+
+    adapter = SimpleNamespace(
+        query_labels=AsyncMock(return_value={
+            "status": "success",
+            "data": [
+                "cluster", "component", "container", "host", "instance",
+                "job", "node", "ceph_daemon", "service_name",
+            ],
+        }),
+        query_label_values=AsyncMock(side_effect=label_values),
+        query_range=AsyncMock(return_value={"status": "success", "data": {"result": []}}),
+    )
+    incident = IncidentContext(
+        "inc_proxmox", "Proxmox Host High Memory",
+        started_at="2026-12-26T23:12:40Z", resolved_at="2026-12-27T00:02:40Z",
+        affected_services=["proxmox"],
+        condition_ref=ConditionReference(
+            1, "grafana", "managed_alerting", "alert_rule",
+            "proxmox_host_memory_high", "16119900200a49e2",
+            labels={
+                "id": "node/pve", "alertname": "Proxmox Host High Memory",
+                "cluster": "proxmox_cluster", "component": "proxmox",
+                "severity": "warning", "owner": "platform",
+            },
+        ),
+    )
+
+    coverage = await loki_target_coverage(adapter, incident)
+
+    assert coverage["validated"] is True
+    assert coverage["method"] == "subject_value_probe"
+    assert coverage["label"] == "host"
+    assert coverage["value"] == "pve"
+    assert coverage["probes"] <= 6
